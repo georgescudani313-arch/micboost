@@ -15,10 +15,11 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/facebook/fishhook/HEAD/fishhook.c -o fishhook.c
           curl -fsSL https://raw.githubusercontent.com/facebook/fishhook/HEAD/fishhook.h -o fishhook.h
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=13.0 \
-            -dynamiclib -framework AudioToolbox \
+          clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=13.0 -c fishhook.c -o fishhook.o
+          clang -x objective-c -fobjc-arc -arch arm64 -isysroot "$SDK" -miphoneos-version-min=13.0 \
+            -dynamiclib -framework AudioToolbox -framework UIKit -framework Foundation \
             -install_name @rpath/MicBoost.dylib \
-            MicBoost.c fishhook.c -o MicBoost.dylib
+            MicBoost.c fishhook.o -o MicBoost.dylib
           codesign -f -s - MicBoost.dylib
 
       - name: Upload dylib
