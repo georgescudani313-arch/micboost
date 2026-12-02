@@ -1,0 +1,28 @@
+name: Build MicBoost Dylib
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fishhook and compile
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/facebook/fishhook/HEAD/fishhook.c -o fishhook.c
+          curl -fsSL https://raw.githubusercontent.com/facebook/fishhook/HEAD/fishhook.h -o fishhook.h
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=13.0 \
+            -dynamiclib -framework AudioToolbox \
+            -install_name @rpath/MicBoost.dylib \
+            MicBoost.c fishhook.c -o MicBoost.dylib
+          codesign -f -s - MicBoost.dylib
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: MicBoost-dylib
+          path: MicBoost.dylib
