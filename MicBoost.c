@@ -1,14 +1,32 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <AVFoundation/AVFoundation.h>
+#import <objc/runtime.h>
 #include <stdint.h>
 #include "fishhook.h"
 
 static volatile float g_micGain = 8.0f;
 static volatile int g_boostEnabled = 1;
+static volatile long g_auHits = 0;
+static volatile long g_aqHits = 0;
+static volatile long g_engHits = 0;
+static volatile int g_lastBits = 0;
+static volatile int g_lastIsFloat = 0;
+
+static void apply_hw_gain(void) {
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    if (session.isInputGainSettable) {
+        [session setInputGain:(g_boostEnabled ? 1.0f : 0.5f) error:nil];
+    }
+}
 
 static void boost_pcm_buffer(void *data, UInt32 byteSize, const AudioStreamBasicDescription *asbd) {
-    if (!g_boostEnabled || !data || byteSize == 0 || !asbd) return;
+    if (!data || byteSize == 0 || !asbd) return;
+    g_lastBits = (int)asbd->mBitsPerChannel;
+    g_lastIsFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) ? 1 : 0;
+
+    if (!g_boostEnabled) return;
     float gain = g_micGain;
     if (gain <= 1.01f) return;
 
@@ -29,6 +47,15 @@ static void boost_pcm_buffer(void *data, UInt32 byteSize, const AudioStreamBasic
             if (s > 32767.0f) s = 32767.0f;
             else if (s < -32768.0f) s = -32768.0f;
             samples[j] = (int16_t)s;
+        }
+    } else if ((asbd->mFormatFlags & kAudioFormatFlagIsSignedInteger) && asbd->mBitsPerChannel == 32) {
+        int32_t *samples = (int32_t *)data;
+        UInt32 count = byteSize / sizeof(int32_t);
+        for (UInt32 j = 0; j < count; j++) {
+            double s = (double)samples[j] * (double)gain;
+            if (s > 2147483647.0) s = 2147483647.0;
+            else if (s < -2147483648.0) s = -2147483648.0;
+            samples[j] = (int32_t)s;
         }
     }
 }
@@ -56,6 +83,7 @@ static OSStatus hooked_AudioUnitRender(
     );
 
     if (status == noErr && inOutputBusNumber == 1 && ioData != NULL) {
+        __sync_fetch_and_add(&g_auHits, 1);
         AudioStreamBasicDescription asbd;
         UInt32 size = sizeof(asbd);
         if (AudioUnitGetProperty(inUnit, kAudioUnitProperty_StreamFormat,
@@ -90,6 +118,7 @@ static void hooked_AQInputCallback(
 ) {
     AQHookContext *ctx = (AQHookContext *)inUserData;
     if (inBuffer && ctx) {
+        __sync_fetch_and_add(&g_aqHits, 1);
         boost_pcm_buffer(inBuffer->mAudioData, inBuffer->mAudioDataByteSize, &ctx->format);
         if (ctx->origCallback) {
             ctx->origCallback(ctx->origUserData, inAQ, inBuffer, inStartTime, inNumPackets, inPacketDesc);
@@ -132,6 +161,68 @@ static OSStatus hooked_AudioQueueNewInput(
     );
 }
 
+// --- Hook 3: AVAudioEngine (AVAudioNode Tap) ---
+@implementation AVAudioNode (MicBoostSwizzle)
+- (void)mb_installTapOnBus:(AVAudioNodeBus)bus
+                bufferSize:(AVAudioFrameCount)bufferSize
+                    format:(AVAudioFormat *)format
+                     block:(AVAudioNodeTapBlock)tapBlock {
+    AVAudioNodeTapBlock wrapped = ^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+        __sync_fetch_and_add(&g_engHits, 1);
+        if (buffer) {
+            AVAudioChannelCount chCount = buffer.format.channelCount;
+            AVAudioFrameCount frames = buffer.frameLength;
+            float gain = g_micGain;
+            if (buffer.floatChannelData) {
+                g_lastBits = 32;
+                g_lastIsFloat = 1;
+                if (g_boostEnabled && gain > 1.01f) {
+                    for (AVAudioChannelCount ch = 0; ch < chCount; ch++) {
+                        float *samples = buffer.floatChannelData[ch];
+                        for (AVAudioFrameCount i = 0; i < frames; i++) {
+                            float s = samples[i] * gain;
+                            if (s > 1.0f) s = 1.0f;
+                            else if (s < -1.0f) s = -1.0f;
+                            samples[i] = s;
+                        }
+                    }
+                }
+            } else if (buffer.int16ChannelData) {
+                g_lastBits = 16;
+                g_lastIsFloat = 0;
+                if (g_boostEnabled && gain > 1.01f) {
+                    for (AVAudioChannelCount ch = 0; ch < chCount; ch++) {
+                        int16_t *samples = buffer.int16ChannelData[ch];
+                        for (AVAudioFrameCount i = 0; i < frames; i++) {
+                            float s = (float)samples[i] * gain;
+                            if (s > 32767.0f) s = 32767.0f;
+                            else if (s < -32768.0f) s = -32768.0f;
+                            samples[i] = (int16_t)s;
+                        }
+                    }
+                }
+            } else if (buffer.int32ChannelData) {
+                g_lastBits = 32;
+                g_lastIsFloat = 0;
+                if (g_boostEnabled && gain > 1.01f) {
+                    for (AVAudioChannelCount ch = 0; ch < chCount; ch++) {
+                        int32_t *samples = buffer.int32ChannelData[ch];
+                        for (AVAudioFrameCount i = 0; i < frames; i++) {
+                            double s = (double)samples[i] * (double)gain;
+                            if (s > 2147483647.0) s = 2147483647.0;
+                            else if (s < -2147483648.0) s = -2147483648.0;
+                            samples[i] = (int32_t)s;
+                        }
+                    }
+                }
+            }
+        }
+        if (tapBlock) tapBlock(buffer, when);
+    };
+    [self mb_installTapOnBus:bus bufferSize:bufferSize format:format block:wrapped];
+}
+@end
+
 // --- Meniu Plutitor ---
 @interface MicBoostMenu : NSObject
 @property (nonatomic, strong) UIButton *floatBtn;
@@ -139,6 +230,8 @@ static OSStatus hooked_AudioQueueNewInput(
 @property (nonatomic, strong) UISwitch *toggleSwitch;
 @property (nonatomic, strong) UISlider *slider;
 @property (nonatomic, strong) UILabel *valueLabel;
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) NSTimer *statusTimer;
 @end
 
 @implementation MicBoostMenu
@@ -199,7 +292,7 @@ static OSStatus hooked_AudioQueueNewInput(
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
         [self.floatBtn addGestureRecognizer:pan];
 
-        self.panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 270, 205)];
+        self.panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 270, 232)];
         self.panel.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.93];
         self.panel.layer.cornerRadius = 16;
         self.panel.layer.borderWidth = 1.2;
@@ -207,7 +300,7 @@ static OSStatus hooked_AudioQueueNewInput(
         self.panel.hidden = YES;
 
         UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 12, 180, 26)];
-        title.text = @"MicBoost";
+        title.text = @"MicBoost v2";
         title.textColor = [UIColor whiteColor];
         title.font = [UIFont boldSystemFontOfSize:17];
         [self.panel addSubview:title];
@@ -262,6 +355,18 @@ static OSStatus hooked_AudioQueueNewInput(
             [self.panel addSubview:pBtn];
         }
 
+        self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 198, 238, 22)];
+        self.statusLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightMedium];
+        self.statusLabel.textColor = [UIColor systemOrangeColor];
+        self.statusLabel.text = @"Mic: Niciun semnal (0)";
+        [self.panel addSubview:self.statusLabel];
+
+        self.statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
+                                                            target:self
+                                                          selector:@selector(updateStatus)
+                                                          userInfo:nil
+                                                           repeats:YES];
+
         [self refreshLabels];
     }
 
@@ -271,6 +376,23 @@ static OSStatus hooked_AudioQueueNewInput(
     }
     [win bringSubviewToFront:self.floatBtn];
     [win bringSubviewToFront:self.panel];
+}
+
+- (void)updateStatus {
+    if (self.panel.hidden) return;
+    long total = g_auHits + g_aqHits + g_engHits;
+    if (total == 0) {
+        self.statusLabel.text = @"Mic: Niciun semnal (0)";
+        self.statusLabel.textColor = [UIColor systemOrangeColor];
+    } else {
+        NSString *src = g_auHits ? @"AU" : (g_aqHits ? @"AQ" : @"ENG");
+        NSString *fmt = g_lastIsFloat ? @"f" : @"i";
+        self.statusLabel.text = [NSString stringWithFormat:@"PRINS (%@ %db%@): %ld", src, g_lastBits, fmt, total];
+        self.statusLabel.textColor = [UIColor systemGreenColor];
+    }
+    if (g_boostEnabled) {
+        apply_hw_gain();
+    }
 }
 
 - (void)refreshLabels {
@@ -289,11 +411,13 @@ static OSStatus hooked_AudioQueueNewInput(
         [win bringSubviewToFront:self.floatBtn];
     }
     self.panel.hidden = !self.panel.hidden;
+    if (!self.panel.hidden) [self updateStatus];
 }
 
 - (void)switchChanged:(UISwitch *)sw {
     g_boostEnabled = sw.isOn ? 1 : 0;
     [[NSUserDefaults standardUserDefaults] setBool:sw.isOn forKey:@"MicBoost_Enabled"];
+    apply_hw_gain();
     [self refreshLabels];
 }
 
@@ -313,6 +437,7 @@ static OSStatus hooked_AudioQueueNewInput(
         [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"MicBoost_Enabled"];
     }
     [[NSUserDefaults standardUserDefaults] setFloat:val forKey:@"MicBoost_Gain"];
+    apply_hw_gain();
     [self refreshLabels];
 }
 
@@ -340,6 +465,12 @@ static void init_mic_boost(void) {
         {"AudioQueueNewInput", (void *)hooked_AudioQueueNewInput, (void **)&orig_AudioQueueNewInput}
     };
     rebind_symbols(rebindings, 2);
+
+    Method origM = class_getInstanceMethod([AVAudioNode class], @selector(installTapOnBus:bufferSize:format:block:));
+    Method swizM = class_getInstanceMethod([AVAudioNode class], @selector(mb_installTapOnBus:bufferSize:format:block:));
+    if (origM && swizM) {
+        method_exchangeImplementations(origM, swizM);
+    }
 
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                       object:nil
