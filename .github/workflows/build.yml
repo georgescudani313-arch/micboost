@@ -19,7 +19,7 @@ jobs:
           clang -x objective-c -fobjc-arc -arch arm64 -isysroot "$SDK" -miphoneos-version-min=13.0 -c MicBoost.c -o MicBoost.o
           clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=13.0 \
             -dynamiclib -fobjc-arc \
-            -framework AudioToolbox -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore \
+            -framework AudioToolbox -framework AVFoundation -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore \
             -install_name @rpath/MicBoost.dylib \
             MicBoost.o fishhook.o -o MicBoost.dylib
           codesign -f -s - MicBoost.dylib
