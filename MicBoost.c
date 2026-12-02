@@ -13,35 +13,76 @@
 #include <mach-o/loader.h>
 #include "fishhook.h"
 
-static volatile float g_micGain = 15.0f;
-static volatile int g_boostEnabled = 1;
-static volatile int g_earrapeMode = 0;  // 1 = mic spart
-static volatile int g_voiceMode = 0;    // 0=Normal, 1=Femeie, 2=Fata, 3=Barbat, 4=Demon, 5=Politie, 6=Robot, 7=Ecou
-static volatile float g_pitchRatio = 1.0f;
+// ============================================================
+//  DANUTXX VIP AUDIO SUITE v6 — REAL-TIME DSP ENGINE
+// ============================================================
 
-static volatile long g_auHits = 0;
-static volatile long g_aqHits = 0;
-static volatile long g_engHits = 0;
-static volatile int g_gotHooks = 0;
-static volatile int g_lastBits = 0;
-static volatile int g_lastIsFloat = 0;
+static volatile int   g_boostEnabled = 1;
+static volatile float g_micGain      = 12.0f;  // 1x - 150x
+static volatile int   g_spartMode    = 0;      // Hard clipping / Mic spart
+static volatile float g_spartDrive   = 0.65f;  // 0.1 - 1.0 agresivitate distors
+static volatile int   g_cleanLoud    = 0;      // Soft-clipping tanh (tare dar clar)
+static volatile float g_bassBoost    = 0.0f;   // 0.0 - 2.5
+static volatile float g_trebleBoost  = 0.0f;   // 0.0 - 2.0
+static volatile float g_noiseGate    = 0.0f;   // 0.0 - 0.12
 
-// --- DSP State (Dual-Tap Hann Pitch Shifter + EQ + Echo + Robot) ---
+static volatile int   g_voiceMode    = 0;      // 0..11
+static volatile float g_pitchRatio   = 1.0f;   // 0.55 - 1.75
+static volatile float g_echoMix      = 0.0f;   // 0.0 - 0.85
+static volatile float g_echoDelayMs  = 200.0f; // 80 - 350 ms
+
+static volatile int   g_fxMode       = 0;      // 0=Off, 1=Sirena, 2=Airhorn, 3=Beep, 4=MicRupt, 5=Vant, 6=Radar
+static volatile float g_fxVolume     = 0.70f;  // 0.1 - 1.0
+static volatile int   g_killMic      = 0;      // 1 = Mute total
+
+// Telemetrie & VU-metru
+static volatile long  g_auHits       = 0;
+static volatile long  g_aqHits       = 0;
+static volatile long  g_engHits      = 0;
+static volatile int   g_gotHooks     = 0;
+static volatile int   g_lastBits     = 0;
+static volatile int   g_lastIsFloat  = 0;
+static volatile int   g_lastSR       = 48000;
+static volatile float g_vuLevel      = 0.0f;
+
+// --- Buffere si stare DSP (fara alocari dinamice pe thread audio) ---
 #define PITCH_BUF_SIZE 4096
-#define PITCH_MASK (PITCH_BUF_SIZE - 1)
+#define PITCH_MASK     (PITCH_BUF_SIZE - 1)
 static float g_pitchBuf[PITCH_BUF_SIZE];
-static int g_pWrite = 0;
+static int   g_pWrite = 0;
 static float g_pPhase = 0.0f;
 
-#define ECHO_SIZE 16384
+#define ECHO_SIZE 32768
 #define ECHO_MASK (ECHO_SIZE - 1)
 static float g_echoBuf[ECHO_SIZE];
-static int g_echoIdx = 0;
+static int   g_echoIdx = 0;
 
-static float g_hpX = 0.0f;
-static float g_hpY = 0.0f;
+// Filtre EQ & Noise Gate
+static float g_hpX = 0.0f, g_hpY = 0.0f;
 static float g_lpY = 0.0f;
-static float g_robotPhase = 0.0f;
+static float g_bassLp = 0.0f;
+static float g_trebLp = 0.0f;
+static float g_envLevel = 0.0f;
+static float g_gateGain = 1.0f;
+
+// Oscilatoare Voice & FX
+static float g_robotPhase  = 0.0f;
+static float g_lfoPhase    = 0.0f;
+static float g_fxPhase1    = 0.0f;
+static float g_fxPhase2    = 0.0f;
+static float g_fxPhase3    = 0.0f;
+static float g_fxLfo       = 0.0f;
+static float g_windLp      = 0.0f;
+static uint32_t g_rngState = 0x1337CAFE;
+
+static inline float fast_noise(void) {
+    uint32_t x = g_rngState;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    g_rngState = x;
+    return ((float)(x & 0xFFFF) / 32768.0f) - 1.0f;
+}
 
 static void apply_hw_gain(void) {
     AVAudioSession *session = [AVAudioSession sharedInstance];
@@ -79,13 +120,104 @@ static inline float apply_lpf(float x, float fc, float sr) {
     return g_lpY;
 }
 
-static inline float process_sample(float x, float sr, float gain, int earrape, int vmode, float pitch) {
+static inline float synth_fx_sample(int fx, float sr) {
+    const float TWO_PI = 6.2831853f;
+    if (fx == 1) {
+        // Sirena Politie (wail 680Hz <-> 1480Hz)
+        g_fxLfo += (TWO_PI * 0.95f) / sr;
+        if (g_fxLfo > TWO_PI) g_fxLfo -= TWO_PI;
+        float freq = 1080.0f + 400.0f * sinf(g_fxLfo);
+        g_fxPhase1 += (TWO_PI * freq) / sr;
+        if (g_fxPhase1 > TWO_PI) g_fxPhase1 -= TWO_PI;
+        float s = sinf(g_fxPhase1);
+        return tanhf(s * 2.2f) * 0.85f;
+    } else if (fx == 2) {
+        // Airhorn MLG (3 oscilatoare sawtooth dezacordate)
+        g_fxPhase1 += 392.0f / sr; if (g_fxPhase1 >= 1.0f) g_fxPhase1 -= 1.0f;
+        g_fxPhase2 += 418.0f / sr; if (g_fxPhase2 >= 1.0f) g_fxPhase2 -= 1.0f;
+        g_fxPhase3 += 496.0f / sr; if (g_fxPhase3 >= 1.0f) g_fxPhase3 -= 1.0f;
+        float saw = ((2.0f * g_fxPhase1 - 1.0f) +
+                     (2.0f * g_fxPhase2 - 1.0f) +
+                     (2.0f * g_fxPhase3 - 1.0f)) * 0.38f;
+        return tanhf(saw * 2.4f);
+    } else if (fx == 3) {
+        // Cenzura BEEP 1000 Hz
+        g_fxPhase1 += (TWO_PI * 1000.0f) / sr;
+        if (g_fxPhase1 > TWO_PI) g_fxPhase1 -= TWO_PI;
+        return sinf(g_fxPhase1) * 0.85f;
+    } else if (fx == 4) {
+        // Mic Rupt (bazait 50Hz + pocnituri statice)
+        g_fxPhase1 += (TWO_PI * 50.0f) / sr;
+        if (g_fxPhase1 > TWO_PI) g_fxPhase1 -= TWO_PI;
+        float hum = sinf(g_fxPhase1) * 0.40f + sinf(g_fxPhase1 * 3.0f) * 0.25f;
+        float n = fast_noise();
+        float crackle = (fabsf(n) > 0.82f) ? (n * 1.4f) : (n * 0.18f);
+        return tanhf((hum + crackle) * 1.8f);
+    } else if (fx == 5) {
+        // Vant / Furtuna 300 km/h
+        g_fxLfo += (TWO_PI * 0.45f) / sr;
+        if (g_fxLfo > TWO_PI) g_fxLfo -= TWO_PI;
+        float gust = 0.55f + 0.45f * sinf(g_fxLfo);
+        float n = fast_noise();
+        g_windLp = g_windLp * 0.92f + n * 0.08f;
+        return tanhf(g_windLp * 4.5f * gust);
+    } else if (fx == 6) {
+        // Alarma / Radar rapid
+        g_fxLfo += (TWO_PI * 4.2f) / sr;
+        if (g_fxLfo > TWO_PI) g_fxLfo -= TWO_PI;
+        float gate = (sinf(g_fxLfo) > 0.0f) ? 1.0f : 0.0f;
+        g_fxPhase1 += (TWO_PI * 1950.0f) / sr;
+        if (g_fxPhase1 > TWO_PI) g_fxPhase1 -= TWO_PI;
+        return sinf(g_fxPhase1) * gate * 0.85f;
+    }
+    return 0.0f;
+}
+
+static inline float process_sample(float x, float sr) {
     if (sr < 8000.0f) sr = 48000.0f;
 
-    // 1. Dual-Tap Hann-Windowed Pitch Shifter (fara pocnituri)
+    // 0. Kill Mic / Mute Total
+    if (g_killMic) {
+        g_vuLevel *= 0.98f;
+        return 0.0f;
+    }
+
+    int fx = g_fxMode;
+    float fxVol = g_fxVolume;
+
+    // Cenzura BEEP inlocuieste complet vocea
+    if (fx == 3) {
+        float beep = synth_fx_sample(3, sr) * fxVol;
+        float a = fabsf(beep);
+        if (a > g_vuLevel) g_vuLevel = a;
+        return beep;
+    }
+
+    // 1. Noise Gate (taie zgomotul de fundal cand taci)
+    float gateThresh = g_noiseGate;
+    if (gateThresh > 0.001f) {
+        float ax = fabsf(x);
+        g_envLevel = (ax > g_envLevel) ? (g_envLevel * 0.90f + ax * 0.10f)
+                                       : (g_envLevel * 0.9985f + ax * 0.0015f);
+        float targetGate = (g_envLevel >= gateThresh) ? 1.0f : 0.0f;
+        g_gateGain = g_gateGain * 0.992f + targetGate * 0.008f;
+        x *= g_gateGain;
+    }
+
+    // 2. Pitch Shifter Dual-Tap cu fereastra Hann (fara pocnituri)
+    int vmode = g_voiceMode;
+    float pitch = g_pitchRatio;
+
+    // Alien (vmode 9) adauga vibrato subtil pe pitch
+    if (vmode == 9) {
+        g_lfoPhase += (6.2831853f * 6.5f) / sr;
+        if (g_lfoPhase > 6.2831853f) g_lfoPhase -= 6.2831853f;
+        pitch *= (1.0f + 0.09f * sinf(g_lfoPhase));
+    }
+
     g_pitchBuf[g_pWrite] = x;
-    if (fabsf(pitch - 1.0f) > 0.015f) {
-        float winLen = sr * 0.036f; // ~36ms fereastra optima pt voce umana
+    if (fabsf(pitch - 1.0f) > 0.012f) {
+        float winLen = sr * 0.036f;
         if (winLen < 256.0f) winLen = 256.0f;
         if (winLen > 2048.0f) winLen = 2048.0f;
 
@@ -107,54 +239,111 @@ static inline float process_sample(float x, float sr, float gain, int earrape, i
     }
     g_pWrite = (g_pWrite + 1) & PITCH_MASK;
 
-    // 2. Modelare timbru / EQ pentru realism
+    // 3. Modelare timbru / EQ dedicat pentru cele 12 voci
     if (vmode == 1) {
-        // Femeie: taie rezonanta groasa de piept (<235 Hz) pt timbru feminin clar
-        x = apply_hpf(x, 235.0f, sr) * 1.18f;
+        // Femeie: elimina rezonanta groasa masculina (<240Hz) + claritate
+        x = apply_hpf(x, 240.0f, sr) * 1.22f;
     } else if (vmode == 2) {
-        // Fata: mai subtire si mai aerisita (<290 Hz)
-        x = apply_hpf(x, 290.0f, sr) * 1.22f;
+        // Fata: timbru tanar si luminos
+        x = apply_hpf(x, 300.0f, sr) * 1.25f;
     } else if (vmode == 3) {
-        // Barbat gros: caldura pe joase, taie zgomotul metalic
-        x = apply_lpf(x, 3400.0f, sr) * 1.15f;
+        // Barbat gros: cald si adanc
+        x = apply_lpf(x, 3200.0f, sr) * 1.18f;
     } else if (vmode == 4) {
-        // Demon: foarte gros + usoara saturatie intunecata
-        x = apply_lpf(x, 2200.0f, sr);
-        x = tanhf(x * 1.75f);
+        // Demon: grav + saturatie intunecata
+        x = apply_lpf(x, 2100.0f, sr);
+        x = tanhf(x * 2.1f);
     } else if (vmode == 5) {
-        // Statie Politie: bandpass 480-2500 Hz + compresie radio
-        x = apply_hpf(x, 480.0f, sr);
-        x = apply_lpf(x, 2500.0f, sr);
-        x = tanhf(x * 2.8f);
+        // Copil: curat si subtire
+        x = apply_hpf(x, 340.0f, sr) * 1.25f;
     } else if (vmode == 6) {
-        // Robot: ring modulator 58 Hz mixat inteligent ca sa se inteleaga cuvintele
-        g_robotPhase += (6.2831853f * 58.0f) / sr;
-        if (g_robotPhase > 6.2831853f) g_robotPhase -= 6.2831853f;
-        float mod = x * sinf(g_robotPhase) * 1.5f;
-        x = x * 0.25f + mod * 0.75f;
+        // Statie Politie: bandpass radio + compresie + static fin
+        x = apply_hpf(x, 480.0f, sr);
+        x = apply_lpf(x, 2400.0f, sr);
+        x = tanhf(x * 3.0f) + fast_noise() * 0.018f;
     } else if (vmode == 7) {
-        // Ecou / Hala (~220ms)
-        int dSamp = (int)(sr * 0.22f);
-        if (dSamp < 64) dSamp = 64;
-        if (dSamp >= ECHO_SIZE) dSamp = ECHO_SIZE - 1;
-        float delayed = g_echoBuf[(g_echoIdx - dSamp) & ECHO_MASK];
-        g_echoBuf[g_echoIdx] = x + delayed * 0.45f;
-        g_echoIdx = (g_echoIdx + 1) & ECHO_MASK;
-        x = x + delayed * 0.55f;
+        // Megafon: medii agresive + overdrive
+        x = apply_hpf(x, 650.0f, sr);
+        x = apply_lpf(x, 2800.0f, sr);
+        x = tanhf(x * 4.2f);
+    } else if (vmode == 8) {
+        // Robot: ring modulator 60Hz inteligibil
+        g_robotPhase += (6.2831853f * 60.0f) / sr;
+        if (g_robotPhase > 6.2831853f) g_robotPhase -= 6.2831853f;
+        float mod = x * sinf(g_robotPhase) * 1.55f;
+        x = x * 0.22f + mod * 0.78f;
+    } else if (vmode == 9) {
+        // Alien: vibrato + modulatie usoara
+        g_robotPhase += (6.2831853f * 32.0f) / sr;
+        if (g_robotPhase > 6.2831853f) g_robotPhase -= 6.2831853f;
+        x = x * (0.72f + 0.35f * sinf(g_robotPhase));
+    } else if (vmode == 11) {
+        // Telefon vechi: banda ingusta 320-2900Hz
+        x = apply_hpf(x, 320.0f, sr);
+        x = apply_lpf(x, 2900.0f, sr);
+        x = tanhf(x * 1.6f);
     }
 
-    // 3. Amplificare + mod "Mic Spart"
+    // 4. EQ Custom (Bass Boost & Claritate Treble)
+    float bass = g_bassBoost;
+    float treb = g_trebleBoost;
+    if (bass > 0.02f || treb > 0.02f) {
+        float aBass = (6.2831853f * 210.0f / sr);
+        if (aBass > 0.5f) aBass = 0.5f;
+        g_bassLp += aBass * (x - g_bassLp);
+
+        float aTreb = (6.2831853f * 3100.0f / sr);
+        if (aTreb > 0.8f) aTreb = 0.8f;
+        g_trebLp += aTreb * (x - g_trebLp);
+
+        float highPart = x - g_trebLp;
+        x = x + (g_bassLp * bass) + (highPart * treb);
+    }
+
+    // 5. Ecou / Pestera (activ daca vmode==10 sau g_echoMix > 0)
+    float echoMix = g_echoMix;
+    if (vmode == 10 && echoMix < 0.55f) echoMix = 0.55f;
+    if (echoMix > 0.01f) {
+        int dSamp = (int)(sr * (g_echoDelayMs * 0.001f));
+        if (dSamp < 128) dSamp = 128;
+        if (dSamp >= ECHO_SIZE) dSamp = ECHO_SIZE - 1;
+        float delayed = g_echoBuf[(g_echoIdx - dSamp) & ECHO_MASK];
+        float fb = (vmode == 10) ? 0.58f : 0.42f;
+        g_echoBuf[g_echoIdx] = x + delayed * fb;
+        g_echoIdx = (g_echoIdx + 1) & ECHO_MASK;
+        x = x + delayed * echoMix;
+    }
+
+    // 6. Amplificare + Clean Loud / Mic Spart
+    float gain = g_micGain;
     if (gain > 1.01f) {
         x *= gain;
     }
-    if (earrape) {
-        if (x > 0.35f) x = 1.0f;
-        else if (x < -0.35f) x = -1.0f;
-        else x *= 2.85f;
+
+    if (g_spartMode) {
+        float drive = 1.0f + g_spartDrive * 5.0f;
+        x *= drive;
+        float thresh = 0.50f - g_spartDrive * 0.34f; // intre 0.45 si 0.16
+        if (x > thresh) x = 1.0f;
+        else if (x < -thresh) x = -1.0f;
+        else x /= thresh;
+    } else if (g_cleanLoud) {
+        x = tanhf(x * 1.35f);
     }
 
+    // 7. Mixare FX Soundboard (Sirena, Airhorn, MicRupt, Vant, Radar)
+    if (fx > 0 && fx != 3) {
+        float fxSamp = synth_fx_sample(fx, sr) * fxVol;
+        x = x * 0.72f + fxSamp;
+    }
+
+    // Limitare finala sigura
     if (x > 1.0f) x = 1.0f;
     else if (x < -1.0f) x = -1.0f;
+
+    float absOut = fabsf(x);
+    if (absOut > g_vuLevel) g_vuLevel = absOut;
+
     return x;
 }
 
@@ -162,28 +351,26 @@ static void boost_pcm_buffer(void *data, UInt32 byteSize, const AudioStreamBasic
     if (!data || byteSize == 0 || !asbd) return;
     g_lastBits = (int)asbd->mBitsPerChannel;
     g_lastIsFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) ? 1 : 0;
+    if (asbd->mSampleRate > 1000.0) g_lastSR = (int)asbd->mSampleRate;
 
-    if (!g_boostEnabled) return;
-    float gain = g_micGain;
-    int earrape = g_earrapeMode;
-    int vmode = g_voiceMode;
-    float pitch = g_pitchRatio;
+    if (!g_boostEnabled && !g_killMic && g_fxMode == 0) {
+        g_vuLevel *= 0.90f;
+        return;
+    }
+
     float sr = (float)asbd->mSampleRate;
-
-    if (gain <= 1.01f && !earrape && vmode == 0 && fabsf(pitch - 1.0f) <= 0.015f) return;
-
     if ((asbd->mFormatFlags & kAudioFormatFlagIsFloat) && asbd->mBitsPerChannel == 32) {
         float *samples = (float *)data;
         UInt32 count = byteSize / sizeof(float);
         for (UInt32 j = 0; j < count; j++) {
-            samples[j] = process_sample(samples[j], sr, gain, earrape, vmode, pitch);
+            samples[j] = process_sample(samples[j], sr);
         }
     } else if (asbd->mBitsPerChannel == 16) {
         int16_t *samples = (int16_t *)data;
         UInt32 count = byteSize / sizeof(int16_t);
         for (UInt32 j = 0; j < count; j++) {
             float norm = (float)samples[j] / 32768.0f;
-            float out = process_sample(norm, sr, gain, earrape, vmode, pitch);
+            float out = process_sample(norm, sr);
             samples[j] = (int16_t)(out * 32767.0f);
         }
     } else if (asbd->mBitsPerChannel == 32) {
@@ -191,37 +378,32 @@ static void boost_pcm_buffer(void *data, UInt32 byteSize, const AudioStreamBasic
         UInt32 count = byteSize / sizeof(int32_t);
         for (UInt32 j = 0; j < count; j++) {
             float norm = (float)((double)samples[j] / 2147483648.0);
-            float out = process_sample(norm, sr, gain, earrape, vmode, pitch);
+            float out = process_sample(norm, sr);
             samples[j] = (int32_t)((double)out * 2147483647.0);
         }
     }
 }
 
-// --- Hook 1: AudioUnitRender ---
-typedef OSStatus (*AudioUnitRender_t)(
-    AudioUnit inUnit,
-    AudioUnitRenderActionFlags *ioActionFlags,
-    const AudioTimeStamp *inTimeStamp,
-    UInt32 inOutputBusNumber,
-    UInt32 inNumberFrames,
-    AudioBufferList *ioData
-);
+// ============================================================
+//  AUDIO HOOKS (AudioUnit + AudioQueue + AVAudioEngine + GOT)
+// ============================================================
 
+typedef OSStatus (*AudioUnitRender_t)(
+    AudioUnit inUnit, AudioUnitRenderActionFlags *ioActionFlags,
+    const AudioTimeStamp *inTimeStamp, UInt32 inOutputBusNumber,
+    UInt32 inNumberFrames, AudioBufferList *ioData
+);
 static AudioUnitRender_t orig_AudioUnitRender = NULL;
 
 static OSStatus hooked_AudioUnitRender(
-    AudioUnit inUnit,
-    AudioUnitRenderActionFlags *ioActionFlags,
-    const AudioTimeStamp *inTimeStamp,
-    UInt32 inOutputBusNumber,
-    UInt32 inNumberFrames,
-    AudioBufferList *ioData
+    AudioUnit inUnit, AudioUnitRenderActionFlags *ioActionFlags,
+    const AudioTimeStamp *inTimeStamp, UInt32 inOutputBusNumber,
+    UInt32 inNumberFrames, AudioBufferList *ioData
 ) {
     if (!orig_AudioUnitRender) return -1;
     OSStatus status = orig_AudioUnitRender(
         inUnit, ioActionFlags, inTimeStamp, inOutputBusNumber, inNumberFrames, ioData
     );
-
     if (status == noErr && inOutputBusNumber == 1 && ioData != NULL) {
         __sync_fetch_and_add(&g_auHits, 1);
         AudioStreamBasicDescription asbd;
@@ -238,17 +420,11 @@ static OSStatus hooked_AudioUnitRender(
     return status;
 }
 
-// --- Hook 2: AudioQueueNewInput ---
 typedef OSStatus (*AudioQueueNewInput_t)(
-    const AudioStreamBasicDescription *inFormat,
-    AudioQueueInputCallback inCallbackProc,
-    void *inUserData,
-    CFRunLoopRef inCallbackRunLoop,
-    CFStringRef inCallbackRunLoopMode,
-    UInt32 inFlags,
-    AudioQueueRef *outAQ
+    const AudioStreamBasicDescription *inFormat, AudioQueueInputCallback inCallbackProc,
+    void *inUserData, CFRunLoopRef inCallbackRunLoop, CFStringRef inCallbackRunLoopMode,
+    UInt32 inFlags, AudioQueueRef *outAQ
 );
-
 static AudioQueueNewInput_t orig_AudioQueueNewInput = NULL;
 
 typedef struct {
@@ -261,11 +437,8 @@ static AQHookContext g_aqSlots[32];
 static int g_aqSlotIdx = 0;
 
 static void hooked_AQInputCallback(
-    void *inUserData,
-    AudioQueueRef inAQ,
-    AudioQueueBufferRef inBuffer,
-    const AudioTimeStamp *inStartTime,
-    UInt32 inNumPackets,
+    void *inUserData, AudioQueueRef inAQ, AudioQueueBufferRef inBuffer,
+    const AudioTimeStamp *inStartTime, UInt32 inNumPackets,
     const AudioStreamPacketDescription *inPacketDesc
 ) {
     AQHookContext *ctx = (AQHookContext *)inUserData;
@@ -279,13 +452,9 @@ static void hooked_AQInputCallback(
 }
 
 static OSStatus hooked_AudioQueueNewInput(
-    const AudioStreamBasicDescription *inFormat,
-    AudioQueueInputCallback inCallbackProc,
-    void *inUserData,
-    CFRunLoopRef inCallbackRunLoop,
-    CFStringRef inCallbackRunLoopMode,
-    UInt32 inFlags,
-    AudioQueueRef *outAQ
+    const AudioStreamBasicDescription *inFormat, AudioQueueInputCallback inCallbackProc,
+    void *inUserData, CFRunLoopRef inCallbackRunLoop, CFStringRef inCallbackRunLoopMode,
+    UInt32 inFlags, AudioQueueRef *outAQ
 ) {
     if (!orig_AudioQueueNewInput) return -1;
     if (inFormat && inCallbackProc) {
@@ -304,7 +473,6 @@ static OSStatus hooked_AudioQueueNewInput(
     );
 }
 
-// --- Direct GOT Patcher ---
 static int patch_got_in_image(const struct mach_header_64 *header, intptr_t slide,
                               void *target_fn, void *replacement_fn) {
     if (!header || header->magic != MH_MAGIC_64 || !target_fn || !replacement_fn) return 0;
@@ -378,7 +546,6 @@ static void patch_got_all(void) {
     }
 }
 
-// --- Hook 3: AVAudioEngine ---
 @implementation AVAudioNode (MicBoostSwizzle)
 - (void)mb_installTapOnBus:(AVAudioNodeBus)bus
                 bufferSize:(AVAudioFrameCount)bufferSize
@@ -386,41 +553,37 @@ static void patch_got_all(void) {
                      block:(AVAudioNodeTapBlock)tapBlock {
     AVAudioNodeTapBlock wrapped = ^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
         __sync_fetch_and_add(&g_engHits, 1);
-        if (buffer && g_boostEnabled) {
-            AVAudioChannelCount chCount = buffer.format.channelCount;
-            AVAudioFrameCount frames = buffer.frameLength;
+        if (buffer) {
             float sr = (float)buffer.format.sampleRate;
-            float gain = g_micGain;
-            int earrape = g_earrapeMode;
-            int vmode = g_voiceMode;
-            float pitch = g_pitchRatio;
-            if (buffer.floatChannelData) {
-                g_lastBits = 32;
-                g_lastIsFloat = 1;
-                for (AVAudioChannelCount ch = 0; ch < chCount; ch++) {
-                    float *samples = buffer.floatChannelData[ch];
-                    for (AVAudioFrameCount i = 0; i < frames; i++) {
-                        samples[i] = process_sample(samples[i], sr, gain, earrape, vmode, pitch);
+            if (sr > 1000.0f) g_lastSR = (int)sr;
+            if (g_boostEnabled || g_killMic || g_fxMode > 0) {
+                AVAudioChannelCount chCount = buffer.format.channelCount;
+                AVAudioFrameCount frames = buffer.frameLength;
+                if (buffer.floatChannelData) {
+                    g_lastBits = 32; g_lastIsFloat = 1;
+                    for (AVAudioChannelCount ch = 0; ch < chCount; ch++) {
+                        float *samples = buffer.floatChannelData[ch];
+                        for (AVAudioFrameCount i = 0; i < frames; i++) {
+                            samples[i] = process_sample(samples[i], sr);
+                        }
                     }
-                }
-            } else if (buffer.int16ChannelData) {
-                g_lastBits = 16;
-                g_lastIsFloat = 0;
-                for (AVAudioChannelCount ch = 0; ch < chCount; ch++) {
-                    int16_t *samples = buffer.int16ChannelData[ch];
-                    for (AVAudioFrameCount i = 0; i < frames; i++) {
-                        float norm = (float)samples[i] / 32768.0f;
-                        samples[i] = (int16_t)(process_sample(norm, sr, gain, earrape, vmode, pitch) * 32767.0f);
+                } else if (buffer.int16ChannelData) {
+                    g_lastBits = 16; g_lastIsFloat = 0;
+                    for (AVAudioChannelCount ch = 0; ch < chCount; ch++) {
+                        int16_t *samples = buffer.int16ChannelData[ch];
+                        for (AVAudioFrameCount i = 0; i < frames; i++) {
+                            float norm = (float)samples[i] / 32768.0f;
+                            samples[i] = (int16_t)(process_sample(norm, sr) * 32767.0f);
+                        }
                     }
-                }
-            } else if (buffer.int32ChannelData) {
-                g_lastBits = 32;
-                g_lastIsFloat = 0;
-                for (AVAudioChannelCount ch = 0; ch < chCount; ch++) {
-                    int32_t *samples = buffer.int32ChannelData[ch];
-                    for (AVAudioFrameCount i = 0; i < frames; i++) {
-                        float norm = (float)((double)samples[i] / 2147483648.0);
-                        samples[i] = (int32_t)((double)process_sample(norm, sr, gain, earrape, vmode, pitch) * 2147483647.0);
+                } else if (buffer.int32ChannelData) {
+                    g_lastBits = 32; g_lastIsFloat = 0;
+                    for (AVAudioChannelCount ch = 0; ch < chCount; ch++) {
+                        int32_t *samples = buffer.int32ChannelData[ch];
+                        for (AVAudioFrameCount i = 0; i < frames; i++) {
+                            float norm = (float)((double)samples[i] / 2147483648.0);
+                            samples[i] = (int32_t)((double)process_sample(norm, sr) * 2147483647.0);
+                        }
                     }
                 }
             }
@@ -431,59 +594,162 @@ static void patch_got_all(void) {
 }
 @end
 
-// --- Helper LED Mov Animat ---
-static void apply_purple_led(CALayer *layer, CGFloat radius) {
-    UIColor *c1 = [UIColor colorWithRed:0.55 green:0.10 blue:0.95 alpha:1.0];
-    UIColor *c2 = [UIColor colorWithRed:0.92 green:0.30 blue:1.00 alpha:1.0];
+// ============================================================
+//  UI VIP EDITION — LED NEON ANIMAT + 4 TAB-URI CU SCROLL
+// ============================================================
 
-    layer.borderWidth = 1.6;
-    layer.borderColor = c1.CGColor;
-    layer.shadowColor = c2.CGColor;
+static void apply_led_theme(CALayer *layer, int themeIdx, CGFloat glowRadius) {
+    [layer removeAnimationForKey:@"vipBorderLED"];
+    [layer removeAnimationForKey:@"vipGlowLED"];
+    [layer removeAnimationForKey:@"vipShadowColorLED"];
+
+    layer.borderWidth = 1.7;
     layer.shadowOffset = CGSizeZero;
-    layer.shadowOpacity = 0.92;
-    layer.shadowRadius = radius;
+    layer.shadowOpacity = 0.95;
+    layer.shadowRadius = glowRadius;
 
-    CABasicAnimation *borderAnim = [CABasicAnimation animationWithKeyPath:@"borderColor"];
-    borderAnim.fromValue = (__bridge id)c1.CGColor;
-    borderAnim.toValue = (__bridge id)c2.CGColor;
-    borderAnim.duration = 1.25;
-    borderAnim.autoreverses = YES;
-    borderAnim.repeatCount = HUGE_VALF;
-    borderAnim.removedOnCompletion = NO;
-    [layer addAnimation:borderAnim forKey:@"purpleBorderLED"];
+    if (themeIdx == 1) {
+        // RGB CURCUBEU ANIMAT
+        NSArray *colors = @[
+            (__bridge id)[UIColor colorWithRed:0.65 green:0.15 blue:1.0 alpha:1.0].CGColor,
+            (__bridge id)[UIColor colorWithRed:1.00 green:0.15 blue:0.55 alpha:1.0].CGColor,
+            (__bridge id)[UIColor colorWithRed:1.00 green:0.25 blue:0.20 alpha:1.0].CGColor,
+            (__bridge id)[UIColor colorWithRed:0.10 green:0.95 blue:0.85 alpha:1.0].CGColor,
+            (__bridge id)[UIColor colorWithRed:0.25 green:1.00 blue:0.45 alpha:1.0].CGColor,
+            (__bridge id)[UIColor colorWithRed:0.65 green:0.15 blue:1.0 alpha:1.0].CGColor
+        ];
+        layer.borderColor = (__bridge CGColorRef)colors[0];
+        layer.shadowColor = (__bridge CGColorRef)colors[0];
+
+        CAKeyframeAnimation *bAnim = [CAKeyframeAnimation animationWithKeyPath:@"borderColor"];
+        bAnim.values = colors;
+        bAnim.duration = 4.0;
+        bAnim.repeatCount = HUGE_VALF;
+        bAnim.removedOnCompletion = NO;
+        [layer addAnimation:bAnim forKey:@"vipBorderLED"];
+
+        CAKeyframeAnimation *sAnim = [CAKeyframeAnimation animationWithKeyPath:@"shadowColor"];
+        sAnim.values = colors;
+        sAnim.duration = 4.0;
+        sAnim.repeatCount = HUGE_VALF;
+        sAnim.removedOnCompletion = NO;
+        [layer addAnimation:sAnim forKey:@"vipShadowColorLED"];
+    } else {
+        UIColor *c1, *c2;
+        if (themeIdx == 2) { // Rosu
+            c1 = [UIColor colorWithRed:0.85 green:0.08 blue:0.20 alpha:1.0];
+            c2 = [UIColor colorWithRed:1.00 green:0.32 blue:0.42 alpha:1.0];
+        } else if (themeIdx == 3) { // Cyan
+            c1 = [UIColor colorWithRed:0.05 green:0.65 blue:0.95 alpha:1.0];
+            c2 = [UIColor colorWithRed:0.35 green:0.95 blue:1.00 alpha:1.0];
+        } else if (themeIdx == 4) { // Verde
+            c1 = [UIColor colorWithRed:0.08 green:0.80 blue:0.35 alpha:1.0];
+            c2 = [UIColor colorWithRed:0.40 green:1.00 blue:0.60 alpha:1.0];
+        } else if (themeIdx == 5) { // Auriu VIP
+            c1 = [UIColor colorWithRed:0.88 green:0.65 blue:0.12 alpha:1.0];
+            c2 = [UIColor colorWithRed:1.00 green:0.88 blue:0.40 alpha:1.0];
+        } else { // 0: Mov VIP (implicit)
+            c1 = [UIColor colorWithRed:0.55 green:0.10 blue:0.96 alpha:1.0];
+            c2 = [UIColor colorWithRed:0.93 green:0.32 blue:1.00 alpha:1.0];
+        }
+
+        layer.borderColor = c1.CGColor;
+        layer.shadowColor = c2.CGColor;
+
+        CABasicAnimation *borderAnim = [CABasicAnimation animationWithKeyPath:@"borderColor"];
+        borderAnim.fromValue = (__bridge id)c1.CGColor;
+        borderAnim.toValue = (__bridge id)c2.CGColor;
+        borderAnim.duration = 1.25;
+        borderAnim.autoreverses = YES;
+        borderAnim.repeatCount = HUGE_VALF;
+        borderAnim.removedOnCompletion = NO;
+        [layer addAnimation:borderAnim forKey:@"vipBorderLED"];
+    }
 
     CABasicAnimation *glowAnim = [CABasicAnimation animationWithKeyPath:@"shadowRadius"];
-    glowAnim.fromValue = @(radius * 0.45);
-    glowAnim.toValue = @(radius * 1.25);
+    glowAnim.fromValue = @(glowRadius * 0.45);
+    glowAnim.toValue = @(glowRadius * 1.28);
     glowAnim.duration = 1.25;
     glowAnim.autoreverses = YES;
     glowAnim.repeatCount = HUGE_VALF;
     glowAnim.removedOnCompletion = NO;
-    [layer addAnimation:glowAnim forKey:@"purpleGlowLED"];
+    [layer addAnimation:glowAnim forKey:@"vipGlowLED"];
 }
 
-// --- Meniu Compact cu Scroll & LED Mov ---
-@interface MicBoostMenu : NSObject
+static UIColor *accent_for_theme(int themeIdx) {
+    switch (themeIdx) {
+        case 1: return [UIColor colorWithRed:0.92 green:0.35 blue:1.00 alpha:1.0];
+        case 2: return [UIColor colorWithRed:1.00 green:0.25 blue:0.38 alpha:1.0];
+        case 3: return [UIColor colorWithRed:0.20 green:0.88 blue:1.00 alpha:1.0];
+        case 4: return [UIColor colorWithRed:0.25 green:0.95 blue:0.50 alpha:1.0];
+        case 5: return [UIColor colorWithRed:1.00 green:0.80 blue:0.25 alpha:1.0];
+        default: return [UIColor colorWithRed:0.74 green:0.28 blue:1.00 alpha:1.0];
+    }
+}
+
+@interface MicBoostVIP : NSObject
+@property (nonatomic, assign) int themeIdx;
+@property (nonatomic, assign) float menuAlpha;
+@property (nonatomic, assign) int compactBar;
+@property (nonatomic, assign) int activeTab;
+
 @property (nonatomic, strong) UIButton *floatBar;
+@property (nonatomic, strong) UIView *liveDot;
 @property (nonatomic, strong) UIView *panel;
-@property (nonatomic, strong) UISwitch *toggleSwitch;
+@property (nonatomic, strong) UILabel *creditLabel;
+@property (nonatomic, strong) CAGradientLayer *ledLine;
+
+@property (nonatomic, strong) NSMutableArray<UIButton *> *tabButtons;
+@property (nonatomic, strong) NSMutableArray<UIScrollView *> *tabScrolls;
+
+// Tab 0: BOOST controls
+@property (nonatomic, strong) UISwitch *masterSwitch;
+@property (nonatomic, strong) UIView *vuFill;
+@property (nonatomic, strong) UILabel *gainLabel;
+@property (nonatomic, strong) UISlider *gainSlider;
 @property (nonatomic, strong) UISwitch *spartSwitch;
-@property (nonatomic, strong) UISlider *slider;
-@property (nonatomic, strong) UILabel *valueLabel;
-@property (nonatomic, strong) UISlider *pitchSlider;
-@property (nonatomic, strong) UILabel *pitchLabel;
+@property (nonatomic, strong) UILabel *spartDriveLabel;
+@property (nonatomic, strong) UISlider *spartDriveSlider;
+@property (nonatomic, strong) UISwitch *cleanSwitch;
+@property (nonatomic, strong) UILabel *bassLabel;
+@property (nonatomic, strong) UISlider *bassSlider;
+@property (nonatomic, strong) UILabel *trebLabel;
+@property (nonatomic, strong) UISlider *trebSlider;
+@property (nonatomic, strong) UILabel *gateLabel;
+@property (nonatomic, strong) UISlider *gateSlider;
+
+// Tab 1: VOCI controls
 @property (nonatomic, strong) NSMutableArray<UIButton *> *voiceButtons;
-@property (nonatomic, strong) UILabel *statusLabel;
-@property (nonatomic, strong) NSTimer *statusTimer;
+@property (nonatomic, strong) UILabel *pitchLabel;
+@property (nonatomic, strong) UISlider *pitchSlider;
+@property (nonatomic, strong) UILabel *echoMixLabel;
+@property (nonatomic, strong) UISlider *echoMixSlider;
+@property (nonatomic, strong) UILabel *echoDelayLabel;
+@property (nonatomic, strong) UISlider *echoDelaySlider;
+
+// Tab 2: FX controls
+@property (nonatomic, strong) NSMutableArray<UIButton *> *fxButtons;
+@property (nonatomic, strong) UISwitch *killSwitch;
+@property (nonatomic, strong) UILabel *fxVolLabel;
+@property (nonatomic, strong) UISlider *fxVolSlider;
+
+// Tab 3: VIP controls
+@property (nonatomic, strong) NSMutableArray<UIButton *> *themeButtons;
+@property (nonatomic, strong) UILabel *alphaLabel;
+@property (nonatomic, strong) UISlider *alphaSlider;
+@property (nonatomic, strong) UISwitch *miniBarSwitch;
+@property (nonatomic, strong) UILabel *diagLabel;
+
+@property (nonatomic, strong) NSTimer *uiTimer;
 @end
 
-@implementation MicBoostMenu
+@implementation MicBoostVIP
 
 + (instancetype)shared {
-    static MicBoostMenu *instance = nil;
+    static MicBoostVIP *instance = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        instance = [[MicBoostMenu alloc] init];
+        instance = [[MicBoostVIP alloc] init];
     });
     return instance;
 }
@@ -491,15 +757,58 @@ static void apply_purple_led(CALayer *layer, CGFloat radius) {
 - (instancetype)init {
     self = [super init];
     if (self) {
+        self.tabButtons = [NSMutableArray array];
+        self.tabScrolls = [NSMutableArray array];
         self.voiceButtons = [NSMutableArray array];
-        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-        if ([ud objectForKey:@"MicBoost_Gain"]) g_micGain = [ud floatForKey:@"MicBoost_Gain"];
-        if ([ud objectForKey:@"MicBoost_Enabled"]) g_boostEnabled = [ud boolForKey:@"MicBoost_Enabled"] ? 1 : 0;
-        if ([ud objectForKey:@"MicBoost_Spart"]) g_earrapeMode = [ud boolForKey:@"MicBoost_Spart"] ? 1 : 0;
-        if ([ud objectForKey:@"MicBoost_Voice"]) g_voiceMode = (int)[ud integerForKey:@"MicBoost_Voice"];
-        if ([ud objectForKey:@"MicBoost_Pitch"]) g_pitchRatio = [ud floatForKey:@"MicBoost_Pitch"];
+        self.fxButtons = [NSMutableArray array];
+        self.themeButtons = [NSMutableArray array];
+        self.themeIdx = 0; // Mov VIP implicit
+        self.menuAlpha = 0.95f;
+        self.compactBar = 1;
+        self.activeTab = 0;
+        [self loadSettings];
     }
     return self;
+}
+
+- (void)loadSettings {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:@"VIP_Enabled"])    g_boostEnabled = [ud boolForKey:@"VIP_Enabled"] ? 1 : 0;
+    if ([ud objectForKey:@"VIP_Gain"])       g_micGain      = [ud floatForKey:@"VIP_Gain"];
+    if ([ud objectForKey:@"VIP_Spart"])      g_spartMode    = [ud boolForKey:@"VIP_Spart"] ? 1 : 0;
+    if ([ud objectForKey:@"VIP_SpartDrive"]) g_spartDrive   = [ud floatForKey:@"VIP_SpartDrive"];
+    if ([ud objectForKey:@"VIP_Clean"])      g_cleanLoud    = [ud boolForKey:@"VIP_Clean"] ? 1 : 0;
+    if ([ud objectForKey:@"VIP_Bass"])       g_bassBoost    = [ud floatForKey:@"VIP_Bass"];
+    if ([ud objectForKey:@"VIP_Treb"])       g_trebleBoost  = [ud floatForKey:@"VIP_Treb"];
+    if ([ud objectForKey:@"VIP_Gate"])       g_noiseGate    = [ud floatForKey:@"VIP_Gate"];
+    if ([ud objectForKey:@"VIP_Voice"])      g_voiceMode    = (int)[ud integerForKey:@"VIP_Voice"];
+    if ([ud objectForKey:@"VIP_Pitch"])      g_pitchRatio   = [ud floatForKey:@"VIP_Pitch"];
+    if ([ud objectForKey:@"VIP_EchoMix"])    g_echoMix      = [ud floatForKey:@"VIP_EchoMix"];
+    if ([ud objectForKey:@"VIP_EchoMs"])     g_echoDelayMs  = [ud floatForKey:@"VIP_EchoMs"];
+    if ([ud objectForKey:@"VIP_FxVol"])      g_fxVolume     = [ud floatForKey:@"VIP_FxVol"];
+    if ([ud objectForKey:@"VIP_Theme"])      self.themeIdx  = (int)[ud integerForKey:@"VIP_Theme"];
+    if ([ud objectForKey:@"VIP_Alpha"])      self.menuAlpha = [ud floatForKey:@"VIP_Alpha"];
+    if ([ud objectForKey:@"VIP_MiniBar"])    self.compactBar = [ud boolForKey:@"VIP_MiniBar"] ? 1 : 0;
+}
+
+- (void)saveSettings {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:(g_boostEnabled != 0) forKey:@"VIP_Enabled"];
+    [ud setFloat:g_micGain forKey:@"VIP_Gain"];
+    [ud setBool:(g_spartMode != 0) forKey:@"VIP_Spart"];
+    [ud setFloat:g_spartDrive forKey:@"VIP_SpartDrive"];
+    [ud setBool:(g_cleanLoud != 0) forKey:@"VIP_Clean"];
+    [ud setFloat:g_bassBoost forKey:@"VIP_Bass"];
+    [ud setFloat:g_trebleBoost forKey:@"VIP_Treb"];
+    [ud setFloat:g_noiseGate forKey:@"VIP_Gate"];
+    [ud setInteger:g_voiceMode forKey:@"VIP_Voice"];
+    [ud setFloat:g_pitchRatio forKey:@"VIP_Pitch"];
+    [ud setFloat:g_echoMix forKey:@"VIP_EchoMix"];
+    [ud setFloat:g_echoDelayMs forKey:@"VIP_EchoMs"];
+    [ud setFloat:g_fxVolume forKey:@"VIP_FxVol"];
+    [ud setInteger:self.themeIdx forKey:@"VIP_Theme"];
+    [ud setFloat:self.menuAlpha forKey:@"VIP_Alpha"];
+    [ud setBool:(self.compactBar != 0) forKey:@"VIP_MiniBar"];
 }
 
 - (UIWindow *)activeWindow {
@@ -518,233 +827,410 @@ static void apply_purple_led(CALayer *layer, CGFloat radius) {
 #pragma clang diagnostic pop
 }
 
+- (UILabel *)makeLabel:(CGRect)frame text:(NSString *)txt size:(CGFloat)sz bold:(BOOL)bold color:(UIColor *)col {
+    UILabel *l = [[UILabel alloc] initWithFrame:frame];
+    l.text = txt;
+    l.textColor = col;
+    l.font = bold ? [UIFont boldSystemFontOfSize:sz] : [UIFont systemFontOfSize:sz];
+    return l;
+}
+
+- (UISwitch *)makeSwitchAtY:(CGFloat)y width:(CGFloat)panelW on:(BOOL)isOn action:(SEL)act {
+    UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(panelW - 56, y - 3, 0, 0)];
+    sw.transform = CGAffineTransformMakeScale(0.72, 0.72);
+    sw.on = isOn;
+    [sw addTarget:self action:act forControlEvents:UIControlEventValueChanged];
+    return sw;
+}
+
+- (UISlider *)makeSlider:(CGRect)frame min:(float)mn max:(float)mx val:(float)v action:(SEL)act {
+    UISlider *sl = [[UISlider alloc] initWithFrame:frame];
+    sl.minimumValue = mn;
+    sl.maximumValue = mx;
+    sl.value = v;
+    sl.maximumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.18];
+    [sl addTarget:self action:act forControlEvents:UIControlEventValueChanged];
+    return sl;
+}
+
 - (void)attachToWindow {
     patch_got_all();
 
     UIWindow *win = [self activeWindow];
     if (!win) return;
 
-    UIColor *purpleMain = [UIColor colorWithRed:0.68 green:0.25 blue:1.0 alpha:1.0];
-    UIColor *purpleNeon = [UIColor colorWithRed:0.86 green:0.45 blue:1.0 alpha:1.0];
-    UIColor *bgDark = [UIColor colorWithRed:0.06 green:0.04 blue:0.10 alpha:0.94];
-
     if (!self.floatBar) {
-        // Bara plutitoare mica cu LED mov
+        // 1. Bara plutitoare compacta cu LED mov + indicator voce
         self.floatBar = [UIButton buttonWithType:UIButtonTypeCustom];
-        self.floatBar.frame = CGRectMake(18, 86, 78, 26);
-        self.floatBar.layer.cornerRadius = 13;
-        self.floatBar.backgroundColor = [UIColor colorWithRed:0.07 green:0.04 blue:0.12 alpha:0.92];
-        self.floatBar.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+        self.floatBar.frame = CGRectMake(16, 78, 86, 24);
+        self.floatBar.layer.cornerRadius = 12;
+        self.floatBar.backgroundColor = [UIColor colorWithRed:0.06 green:0.03 blue:0.11 alpha:0.93];
+        self.floatBar.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
+        self.floatBar.contentEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 0);
+        [self.floatBar setTitle:@"danutxx" forState:UIControlStateNormal];
         [self.floatBar setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         [self.floatBar addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
-        apply_purple_led(self.floatBar.layer, 7.0);
+
+        self.liveDot = [[UIView alloc] initWithFrame:CGRectMake(8, 8.5, 7, 7)];
+        self.liveDot.layer.cornerRadius = 3.5;
+        self.liveDot.backgroundColor = [UIColor systemPurpleColor];
+        self.liveDot.userInteractionEnabled = NO;
+        [self.floatBar addSubview:self.liveDot];
 
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
         [self.floatBar addGestureRecognizer:pan];
 
-        // Panou exterior (pentru glow LED mov vizibil in afara)
-        CGFloat panelW = 240.0;
-        CGFloat panelH = 215.0;
+        // 2. Panou VIP compact cu glow exterior
+        CGFloat panelW = 260.0;
+        CGFloat panelH = 248.0;
         self.panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, panelW, panelH)];
-        self.panel.backgroundColor = bgDark;
-        self.panel.layer.cornerRadius = 14;
+        self.panel.backgroundColor = [UIColor colorWithRed:0.05 green:0.03 blue:0.09 alpha:0.96];
+        self.panel.layer.cornerRadius = 15;
         self.panel.clipsToBounds = NO;
         self.panel.hidden = YES;
-        apply_purple_led(self.panel.layer, 11.0);
 
-        // Container interior rotunjit (pentru scroll)
         UIView *inner = [[UIView alloc] initWithFrame:self.panel.bounds];
         inner.backgroundColor = [UIColor clearColor];
-        inner.layer.cornerRadius = 14;
+        inner.layer.cornerRadius = 15;
         inner.clipsToBounds = YES;
         [self.panel addSubview:inner];
 
-        // Header fix sus
-        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(12, 7, 180, 17)];
-        title.text = @"MicBoost v5";
-        title.textColor = [UIColor whiteColor];
-        title.font = [UIFont boldSystemFontOfSize:14];
+        // Header VIP
+        UILabel *title = [self makeLabel:CGRectMake(12, 7, 130, 16) text:@"DANUTXX" size:13.5 bold:YES color:[UIColor whiteColor]];
         [inner addSubview:title];
 
-        UILabel *credit = [[UILabel alloc] initWithFrame:CGRectMake(12, 23, 180, 14)];
-        credit.text = @"made by danutxx";
-        credit.textColor = purpleNeon;
-        credit.font = [UIFont boldSystemFontOfSize:10.5];
-        [inner addSubview:credit];
+        UILabel *vipBadge = [self makeLabel:CGRectMake(83, 8, 34, 14) text:@"VIP" size:9.5 bold:YES color:[UIColor blackColor]];
+        vipBadge.textAlignment = NSTextAlignmentCenter;
+        vipBadge.backgroundColor = [UIColor colorWithRed:0.86 green:0.45 blue:1.0 alpha:1.0];
+        vipBadge.layer.cornerRadius = 4;
+        vipBadge.clipsToBounds = YES;
+        vipBadge.tag = 9001;
+        [inner addSubview:vipBadge];
+
+        self.creditLabel = [self makeLabel:CGRectMake(12, 23, 185, 13) text:@"made by danutxx • Audio Suite" size:9.5 bold:YES color:[UIColor colorWithRed:0.85 green:0.50 blue:1.0 alpha:1.0]];
+        [inner addSubview:self.creditLabel];
 
         UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
         closeBtn.frame = CGRectMake(panelW - 34, 6, 28, 28);
         [closeBtn setTitle:@"✕" forState:UIControlStateNormal];
-        [closeBtn setTitleColor:purpleNeon forState:UIControlStateNormal];
+        [closeBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         closeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
         [closeBtn addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
         [inner addSubview:closeBtn];
 
-        // Linie LED mov sub header
-        CAGradientLayer *ledLine = [CAGradientLayer layer];
-        ledLine.frame = CGRectMake(0, 41, panelW, 1.5);
-        ledLine.colors = @[
-            (__bridge id)[UIColor colorWithRed:0.45 green:0.05 blue:0.85 alpha:0.2].CGColor,
-            (__bridge id)purpleNeon.CGColor,
-            (__bridge id)[UIColor colorWithRed:0.45 green:0.05 blue:0.85 alpha:0.2].CGColor
-        ];
-        ledLine.startPoint = CGPointMake(0, 0.5);
-        ledLine.endPoint = CGPointMake(1, 0.5);
-        [inner.layer addSublayer:ledLine];
+        // Linie LED neon sub header
+        self.ledLine = [CAGradientLayer layer];
+        self.ledLine.frame = CGRectMake(0, 39, panelW, 1.5);
+        self.ledLine.startPoint = CGPointMake(0, 0.5);
+        self.ledLine.endPoint = CGPointMake(1, 0.5);
+        [inner.layer addSublayer:self.ledLine];
 
-        // ScrollView pentru toate optiunile
-        UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 43, panelW, panelH - 43)];
-        scroll.showsVerticalScrollIndicator = YES;
-        scroll.indicatorStyle = UIScrollViewIndicatorStyleWhite;
-        scroll.alwaysBounceVertical = YES;
-        scroll.delaysContentTouches = NO;
-        [inner addSubview:scroll];
+        // Bara 4 Tab-uri (BOOST | VOCI | FX | VIP)
+        NSArray *tabTitles = @[@"BOOST", @"VOCI", @"FX", @"VIP"];
+        CGFloat tabY = 44.0, tabH = 24.0, tabPad = 8.0, tabGap = 5.0;
+        CGFloat tabW = (panelW - tabPad * 2 - tabGap * 3) / 4.0;
+        for (NSInteger i = 0; i < 4; i++) {
+            UIButton *tb = [UIButton buttonWithType:UIButtonTypeCustom];
+            tb.frame = CGRectMake(tabPad + i * (tabW + tabGap), tabY, tabW, tabH);
+            tb.layer.cornerRadius = 7;
+            tb.layer.borderWidth = 1.0;
+            tb.tag = i;
+            [tb setTitle:tabTitles[i] forState:UIControlStateNormal];
+            [tb setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            tb.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
+            [tb addTarget:self action:@selector(tabTapped:) forControlEvents:UIControlEventTouchUpInside];
+            [inner addSubview:tb];
+            [self.tabButtons addObject:tb];
+        }
+
+        // 4 ScrollView-uri dedicate
+        CGRect contentRect = CGRectMake(0, 72, panelW, panelH - 72);
+        for (NSInteger i = 0; i < 4; i++) {
+            UIScrollView *sv = [[UIScrollView alloc] initWithFrame:contentRect];
+            sv.showsVerticalScrollIndicator = YES;
+            sv.indicatorStyle = UIScrollViewIndicatorStyleWhite;
+            sv.alwaysBounceVertical = YES;
+            sv.delaysContentTouches = NO;
+            sv.hidden = (i != 0);
+            [inner addSubview:sv];
+            [self.tabScrolls addObject:sv];
+        }
 
         CGFloat pad = 12.0;
         CGFloat fullW = panelW - pad * 2;
-        CGFloat y = 8.0;
 
-        // Row 1: Mod Activ
-        UILabel *onLabel = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, 150, 24)];
-        onLabel.text = @"Mod Activ";
-        onLabel.textColor = [UIColor whiteColor];
-        onLabel.font = [UIFont boldSystemFontOfSize:13];
-        [scroll addSubview:onLabel];
+        // ==================== TAB 0: BOOST ====================
+        UIScrollView *sBoost = self.tabScrolls[0];
+        CGFloat y = 6.0;
 
-        self.toggleSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(panelW - 58, y - 3, 0, 0)];
-        self.toggleSwitch.transform = CGAffineTransformMakeScale(0.76, 0.76);
-        self.toggleSwitch.on = (g_boostEnabled != 0);
-        self.toggleSwitch.onTintColor = purpleMain;
-        [self.toggleSwitch addTarget:self action:@selector(switchChanged:) forControlEvents:UIControlEventValueChanged];
-        [scroll addSubview:self.toggleSwitch];
+        [sBoost addSubview:[self makeLabel:CGRectMake(pad, y, 160, 22) text:@"Sistem Audio VIP" size:12.5 bold:YES color:[UIColor whiteColor]]];
+        self.masterSwitch = [self makeSwitchAtY:y width:panelW on:(g_boostEnabled != 0) action:@selector(masterChanged:)];
+        [sBoost addSubview:self.masterSwitch];
+        y += 28.0;
+
+        // VU Meter Live
+        UIView *vuBg = [[UIView alloc] initWithFrame:CGRectMake(pad, y, fullW, 8)];
+        vuBg.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+        vuBg.layer.cornerRadius = 4;
+        vuBg.clipsToBounds = YES;
+        [sBoost addSubview:vuBg];
+
+        self.vuFill = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 2, 8)];
+        self.vuFill.layer.cornerRadius = 4;
+        self.vuFill.backgroundColor = [UIColor colorWithRed:0.80 green:0.30 blue:1.0 alpha:1.0];
+        [vuBg addSubview:self.vuFill];
+        y += 16.0;
+
+        // Putere Mic 1x - 150x
+        self.gainLabel = [self makeLabel:CGRectMake(pad, y, fullW, 16) text:@"" size:11.5 bold:YES color:[UIColor whiteColor]];
+        [sBoost addSubview:self.gainLabel];
+        y += 18.0;
+
+        self.gainSlider = [self makeSlider:CGRectMake(pad, y, fullW, 22) min:1.0f max:150.0f val:g_micGain action:@selector(gainChanged:)];
+        [sBoost addSubview:self.gainSlider];
+        y += 26.0;
+
+        // Presets Putere
+        NSArray *presets = @[@1, @15, @50, @150];
+        CGFloat pGap = 6.0, pW = (fullW - pGap * 3) / 4.0;
+        for (NSInteger i = 0; i < 4; i++) {
+            UIButton *pb = [UIButton buttonWithType:UIButtonTypeSystem];
+            pb.frame = CGRectMake(pad + i * (pW + pGap), y, pW, 24);
+            pb.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+            pb.layer.cornerRadius = 6;
+            pb.layer.borderWidth = 1.0;
+            pb.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+            pb.tag = [presets[i] integerValue];
+            [pb setTitle:[NSString stringWithFormat:@"%@x", presets[i]] forState:UIControlStateNormal];
+            [pb setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            pb.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+            [pb addTarget:self action:@selector(presetTapped:) forControlEvents:UIControlEventTouchUpInside];
+            [sBoost addSubview:pb];
+        }
         y += 32.0;
 
-        // Row 2: Mic Spart
-        UILabel *spartLabel = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, 155, 24)];
-        spartLabel.text = @"Mic Spart (Distors)";
-        spartLabel.textColor = [UIColor colorWithRed:1.0 green:0.40 blue:0.75 alpha:1.0];
-        spartLabel.font = [UIFont boldSystemFontOfSize:12.5];
-        [scroll addSubview:spartLabel];
+        // Mod Mic Spart
+        [sBoost addSubview:[self makeLabel:CGRectMake(pad, y, 175, 22) text:@"Mod Mic Spart (Earrape)" size:12 bold:YES color:[UIColor colorWithRed:1.0 green:0.40 blue:0.75 alpha:1.0]]];
+        self.spartSwitch = [self makeSwitchAtY:y width:panelW on:(g_spartMode != 0) action:@selector(spartChanged:)];
+        [sBoost addSubview:self.spartSwitch];
+        y += 28.0;
 
-        self.spartSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(panelW - 58, y - 3, 0, 0)];
-        self.spartSwitch.transform = CGAffineTransformMakeScale(0.76, 0.76);
-        self.spartSwitch.on = (g_earrapeMode != 0);
-        self.spartSwitch.onTintColor = [UIColor systemPinkColor];
-        [self.spartSwitch addTarget:self action:@selector(spartChanged:) forControlEvents:UIControlEventValueChanged];
-        [scroll addSubview:self.spartSwitch];
-        y += 34.0;
+        self.spartDriveLabel = [self makeLabel:CGRectMake(pad, y, fullW, 16) text:@"" size:11 bold:NO color:[UIColor lightGrayColor]];
+        [sBoost addSubview:self.spartDriveLabel];
+        y += 17.0;
 
-        // Row 3: Slider Putere
-        self.valueLabel = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, fullW, 18)];
-        self.valueLabel.textColor = [UIColor whiteColor];
-        self.valueLabel.font = [UIFont boldSystemFontOfSize:12];
-        [scroll addSubview:self.valueLabel];
-        y += 20.0;
+        self.spartDriveSlider = [self makeSlider:CGRectMake(pad, y, fullW, 22) min:0.10f max:1.00f val:g_spartDrive action:@selector(spartDriveChanged:)];
+        [sBoost addSubview:self.spartDriveSlider];
+        y += 28.0;
 
-        self.slider = [[UISlider alloc] initWithFrame:CGRectMake(pad, y, fullW, 24)];
-        self.slider.minimumValue = 1.0f;
-        self.slider.maximumValue = 100.0f;
-        self.slider.value = g_micGain;
-        self.slider.minimumTrackTintColor = purpleMain;
-        self.slider.thumbTintColor = purpleNeon;
-        [self.slider addTarget:self action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];
-        [scroll addSubview:self.slider];
+        // Clean Loud Limiter
+        [sBoost addSubview:[self makeLabel:CGRectMake(pad, y, 175, 22) text:@"Tare & Clar (Fara distorsiuni)" size:11.5 bold:YES color:[UIColor whiteColor]]];
+        self.cleanSwitch = [self makeSwitchAtY:y width:panelW on:(g_cleanLoud != 0) action:@selector(cleanChanged:)];
+        [sBoost addSubview:self.cleanSwitch];
         y += 30.0;
 
-        // Row 4: Presets putere
-        NSArray *presets = @[@1, @10, @40, @100];
-        CGFloat pGap = 6.0;
-        CGFloat pW = (fullW - pGap * 3) / 4.0;
-        for (NSInteger i = 0; i < 4; i++) {
-            NSInteger val = [presets[i] integerValue];
-            UIButton *pBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-            pBtn.frame = CGRectMake(pad + i * (pW + pGap), y, pW, 26);
-            pBtn.backgroundColor = [UIColor colorWithRed:0.65 green:0.20 blue:1.0 alpha:0.20];
-            pBtn.layer.cornerRadius = 7;
-            pBtn.layer.borderWidth = 1.0;
-            pBtn.layer.borderColor = [UIColor colorWithRed:0.75 green:0.35 blue:1.0 alpha:0.45].CGColor;
-            pBtn.tag = val;
-            [pBtn setTitle:[NSString stringWithFormat:@"%ldx", (long)val] forState:UIControlStateNormal];
-            [pBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-            pBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.5];
-            [pBtn addTarget:self action:@selector(presetTapped:) forControlEvents:UIControlEventTouchUpInside];
-            [scroll addSubview:pBtn];
+        // Bass Boost
+        self.bassLabel = [self makeLabel:CGRectMake(pad, y, fullW, 16) text:@"" size:11 bold:YES color:[UIColor whiteColor]];
+        [sBoost addSubview:self.bassLabel];
+        y += 17.0;
+        self.bassSlider = [self makeSlider:CGRectMake(pad, y, fullW, 22) min:0.0f max:2.5f val:g_bassBoost action:@selector(bassChanged:)];
+        [sBoost addSubview:self.bassSlider];
+        y += 26.0;
+
+        // Treble / Claritate
+        self.trebLabel = [self makeLabel:CGRectMake(pad, y, fullW, 16) text:@"" size:11 bold:YES color:[UIColor whiteColor]];
+        [sBoost addSubview:self.trebLabel];
+        y += 17.0;
+        self.trebSlider = [self makeSlider:CGRectMake(pad, y, fullW, 22) min:0.0f max:2.0f val:g_trebleBoost action:@selector(trebChanged:)];
+        [sBoost addSubview:self.trebSlider];
+        y += 26.0;
+
+        // Noise Gate
+        self.gateLabel = [self makeLabel:CGRectMake(pad, y, fullW, 16) text:@"" size:11 bold:YES color:[UIColor whiteColor]];
+        [sBoost addSubview:self.gateLabel];
+        y += 17.0;
+        self.gateSlider = [self makeSlider:CGRectMake(pad, y, fullW, 22) min:0.0f max:0.12f val:g_noiseGate action:@selector(gateChanged:)];
+        [sBoost addSubview:self.gateSlider];
+        y += 34.0;
+
+        sBoost.contentSize = CGSizeMake(panelW, y);
+
+        // ==================== TAB 1: VOCI (12 VOCI) ====================
+        UIScrollView *sVoice = self.tabScrolls[1];
+        y = 6.0;
+
+        NSArray *vNames = @[@"Normal", @"Femeie", @"Fata", @"Barbat", @"Demon", @"Copil",
+                            @"Politie", @"Megafon", @"Robot", @"Alien", @"Pestera", @"Telefon"];
+        CGFloat vGapX = 7.0, vGapY = 6.0, vW = (fullW - vGapX) / 2.0, vH = 27.0;
+        for (NSInteger i = 0; i < 12; i++) {
+            NSInteger row = i / 2, col = i % 2;
+            UIButton *vb = [UIButton buttonWithType:UIButtonTypeCustom];
+            vb.frame = CGRectMake(pad + col * (vW + vGapX), y + row * (vH + vGapY), vW, vH);
+            vb.layer.cornerRadius = 7;
+            vb.layer.borderWidth = 1.0;
+            vb.tag = i;
+            [vb setTitle:vNames[i] forState:UIControlStateNormal];
+            [vb setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            vb.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+            [vb addTarget:self action:@selector(voiceTapped:) forControlEvents:UIControlEventTouchUpInside];
+            [sVoice addSubview:vb];
+            [self.voiceButtons addObject:vb];
         }
-        y += 36.0;
+        y += 6 * (vH + vGapY) + 8.0;
 
-        // Row 5: Voice Changer (8 voci in grila 2x4)
-        UILabel *vcHeader = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, fullW, 18)];
-        vcHeader.text = @"Voice Changer (8 voci):";
-        vcHeader.textColor = purpleNeon;
-        vcHeader.font = [UIFont boldSystemFontOfSize:12];
-        [scroll addSubview:vcHeader];
-        y += 22.0;
+        // Reglaj fin Ton
+        self.pitchLabel = [self makeLabel:CGRectMake(pad, y, fullW, 16) text:@"" size:11 bold:YES color:[UIColor whiteColor]];
+        [sVoice addSubview:self.pitchLabel];
+        y += 17.0;
+        self.pitchSlider = [self makeSlider:CGRectMake(pad, y, fullW, 22) min:0.55f max:1.75f val:g_pitchRatio action:@selector(pitchChanged:)];
+        [sVoice addSubview:self.pitchSlider];
+        y += 26.0;
 
-        NSArray *voiceNames = @[@"Normal", @"Femeie", @"Fata", @"Barbat", @"Demon", @"Politie", @"Robot", @"Ecou"];
-        CGFloat vGapX = 8.0;
-        CGFloat vGapY = 6.0;
-        CGFloat vW = (fullW - vGapX) / 2.0;
-        CGFloat vH = 28.0;
-        for (NSInteger i = 0; i < 8; i++) {
-            NSInteger row = i / 2;
-            NSInteger col = i % 2;
-            UIButton *vBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-            vBtn.frame = CGRectMake(pad + col * (vW + vGapX), y + row * (vH + vGapY), vW, vH);
-            vBtn.layer.cornerRadius = 8;
-            vBtn.layer.borderWidth = 1.0;
-            vBtn.tag = i;
-            [vBtn setTitle:voiceNames[i] forState:UIControlStateNormal];
-            [vBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-            vBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.5];
-            [vBtn addTarget:self action:@selector(voiceBtnTapped:) forControlEvents:UIControlEventTouchUpInside];
-            [scroll addSubview:vBtn];
-            [self.voiceButtons addObject:vBtn];
-        }
-        y += 4 * (vH + vGapY) + 6.0;
+        // Ecou Mix
+        self.echoMixLabel = [self makeLabel:CGRectMake(pad, y, fullW, 16) text:@"" size:11 bold:YES color:[UIColor whiteColor]];
+        [sVoice addSubview:self.echoMixLabel];
+        y += 17.0;
+        self.echoMixSlider = [self makeSlider:CGRectMake(pad, y, fullW, 22) min:0.0f max:0.85f val:g_echoMix action:@selector(echoMixChanged:)];
+        [sVoice addSubview:self.echoMixSlider];
+        y += 26.0;
 
-        // Row 6: Reglaj fin ton (Pitch)
-        self.pitchLabel = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, fullW, 18)];
-        self.pitchLabel.textColor = [UIColor whiteColor];
-        self.pitchLabel.font = [UIFont boldSystemFontOfSize:11.5];
-        [scroll addSubview:self.pitchLabel];
-        y += 20.0;
-
-        self.pitchSlider = [[UISlider alloc] initWithFrame:CGRectMake(pad, y, fullW, 24)];
-        self.pitchSlider.minimumValue = 0.60f;
-        self.pitchSlider.maximumValue = 1.65f;
-        self.pitchSlider.value = g_pitchRatio;
-        self.pitchSlider.minimumTrackTintColor = purpleNeon;
-        self.pitchSlider.thumbTintColor = [UIColor whiteColor];
-        [self.pitchSlider addTarget:self action:@selector(pitchSliderChanged:) forControlEvents:UIControlEventValueChanged];
-        [scroll addSubview:self.pitchSlider];
+        // Timp Ecou
+        self.echoDelayLabel = [self makeLabel:CGRectMake(pad, y, fullW, 16) text:@"" size:11 bold:YES color:[UIColor whiteColor]];
+        [sVoice addSubview:self.echoDelayLabel];
+        y += 17.0;
+        self.echoDelaySlider = [self makeSlider:CGRectMake(pad, y, fullW, 22) min:80.0f max:350.0f val:g_echoDelayMs action:@selector(echoDelayChanged:)];
+        [sVoice addSubview:self.echoDelaySlider];
         y += 32.0;
 
-        // Row 7: Status Live
-        self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, fullW, 18)];
-        self.statusLabel.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightMedium];
-        self.statusLabel.textColor = [UIColor systemOrangeColor];
-        self.statusLabel.text = @"H:0 | Astept microfon...";
-        [scroll addSubview:self.statusLabel];
-        y += 22.0;
+        sVoice.contentSize = CGSizeMake(panelW, y);
 
-        // Footer Credit
-        UILabel *footer = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, fullW, 18)];
-        footer.text = @"made by danutxx";
-        footer.textAlignment = NSTextAlignmentCenter;
-        footer.textColor = purpleNeon;
-        footer.font = [UIFont boldSystemFontOfSize:11];
-        [scroll addSubview:footer];
-        y += 24.0;
+        // ==================== TAB 2: FX / SOUNDBOARD ====================
+        UIScrollView *sFx = self.tabScrolls[2];
+        y = 6.0;
 
-        scroll.contentSize = CGSizeMake(panelW, y);
+        [sFx addSubview:[self makeLabel:CGRectMake(pad, y, fullW, 15) text:@"Sunete live direct pe microfon:" size:11 bold:YES color:[UIColor lightGrayColor]]];
+        y += 20.0;
 
-        self.statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
-                                                            target:self
-                                                          selector:@selector(updateStatus)
-                                                          userInfo:nil
-                                                           repeats:YES];
+        NSArray *fxNames = @[@"Sirena Politie", @"Airhorn Claxon", @"BEEP Cenzura",
+                             @"Mic Rupt Static", @"Vant 300km/h", @"Alarma Radar"];
+        for (NSInteger i = 0; i < 6; i++) {
+            NSInteger row = i / 2, col = i % 2;
+            UIButton *fb = [UIButton buttonWithType:UIButtonTypeCustom];
+            fb.frame = CGRectMake(pad + col * (vW + vGapX), y + row * (30.0 + 6.0), vW, 30.0);
+            fb.layer.cornerRadius = 8;
+            fb.layer.borderWidth = 1.0;
+            fb.tag = i + 1;
+            [fb setTitle:fxNames[i] forState:UIControlStateNormal];
+            [fb setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            fb.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
+            [fb addTarget:self action:@selector(fxTapped:) forControlEvents:UIControlEventTouchUpInside];
+            [sFx addSubview:fb];
+            [self.fxButtons addObject:fb];
+        }
+        y += 3 * 36.0 + 6.0;
 
-        [self refreshLabels];
+        UIButton *stopFxBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        stopFxBtn.frame = CGRectMake(pad, y, fullW, 28);
+        stopFxBtn.backgroundColor = [UIColor colorWithRed:0.85 green:0.12 blue:0.25 alpha:0.35];
+        stopFxBtn.layer.cornerRadius = 7;
+        stopFxBtn.layer.borderWidth = 1.0;
+        stopFxBtn.layer.borderColor = [UIColor systemRedColor].CGColor;
+        [stopFxBtn setTitle:@"OPRESTE TOATE SUNETELE FX" forState:UIControlStateNormal];
+        [stopFxBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        stopFxBtn.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
+        [stopFxBtn addTarget:self action:@selector(stopFxTapped) forControlEvents:UIControlEventTouchUpInside];
+        [sFx addSubview:stopFxBtn];
+        y += 36.0;
+
+        self.fxVolLabel = [self makeLabel:CGRectMake(pad, y, fullW, 16) text:@"" size:11 bold:YES color:[UIColor whiteColor]];
+        [sFx addSubview:self.fxVolLabel];
+        y += 17.0;
+        self.fxVolSlider = [self makeSlider:CGRectMake(pad, y, fullW, 22) min:0.10f max:1.00f val:g_fxVolume action:@selector(fxVolChanged:)];
+        [sFx addSubview:self.fxVolSlider];
+        y += 28.0;
+
+        [sFx addSubview:[self makeLabel:CGRectMake(pad, y, 175, 22) text:@"MUTE TOTAL (Kill Mic)" size:12 bold:YES color:[UIColor systemRedColor]]];
+        self.killSwitch = [self makeSwitchAtY:y width:panelW on:(g_killMic != 0) action:@selector(killChanged:)];
+        self.killSwitch.onTintColor = [UIColor systemRedColor];
+        [sFx addSubview:self.killSwitch];
+        y += 34.0;
+
+        sFx.contentSize = CGSizeMake(panelW, y);
+
+        // ==================== TAB 3: VIP / SETARI ====================
+        UIScrollView *sVip = self.tabScrolls[3];
+        y = 6.0;
+
+        [sVip addSubview:[self makeLabel:CGRectMake(pad, y, fullW, 16) text:@"Culoare LED Neon:" size:11.5 bold:YES color:[UIColor whiteColor]]];
+        y += 20.0;
+
+        NSArray *tNames = @[@"Mov VIP", @"RGB Neon", @"Rosu", @"Cyan", @"Verde", @"Auriu"];
+        CGFloat tGap = 6.0, tW = (fullW - tGap * 2) / 3.0, tH = 26.0;
+        for (NSInteger i = 0; i < 6; i++) {
+            NSInteger row = i / 3, col = i % 3;
+            UIButton *tb = [UIButton buttonWithType:UIButtonTypeCustom];
+            tb.frame = CGRectMake(pad + col * (tW + tGap), y + row * (tH + 6.0), tW, tH);
+            tb.layer.cornerRadius = 7;
+            tb.layer.borderWidth = 1.0;
+            tb.tag = i;
+            [tb setTitle:tNames[i] forState:UIControlStateNormal];
+            [tb setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            tb.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
+            [tb addTarget:self action:@selector(themeTapped:) forControlEvents:UIControlEventTouchUpInside];
+            [sVip addSubview:tb];
+            [self.themeButtons addObject:tb];
+        }
+        y += 2 * 32.0 + 8.0;
+
+        self.alphaLabel = [self makeLabel:CGRectMake(pad, y, fullW, 16) text:@"" size:11 bold:YES color:[UIColor whiteColor]];
+        [sVip addSubview:self.alphaLabel];
+        y += 17.0;
+        self.alphaSlider = [self makeSlider:CGRectMake(pad, y, fullW, 22) min:0.50f max:1.00f val:self.menuAlpha action:@selector(alphaChanged:)];
+        [sVip addSubview:self.alphaSlider];
+        y += 28.0;
+
+        [sVip addSubview:[self makeLabel:CGRectMake(pad, y, 175, 22) text:@"Bara Plutitoare Mini" size:11.5 bold:YES color:[UIColor whiteColor]]];
+        self.miniBarSwitch = [self makeSwitchAtY:y width:panelW on:(self.compactBar != 0) action:@selector(miniBarChanged:)];
+        [sVip addSubview:self.miniBarSwitch];
+        y += 32.0;
+
+        UIButton *resetBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        resetBtn.frame = CGRectMake(pad, y, fullW, 28);
+        resetBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+        resetBtn.layer.cornerRadius = 7;
+        resetBtn.layer.borderWidth = 1.0;
+        resetBtn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+        [resetBtn setTitle:@"Reseteaza Toate Setarile" forState:UIControlStateNormal];
+        [resetBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        resetBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+        [resetBtn addTarget:self action:@selector(resetAllTapped) forControlEvents:UIControlEventTouchUpInside];
+        [sVip addSubview:resetBtn];
+        y += 36.0;
+
+        // Consola Diagnostic Live
+        self.diagLabel = [self makeLabel:CGRectMake(pad, y, fullW, 34) text:@"Astept semnal microfon..." size:10 bold:NO color:[UIColor lightGrayColor]];
+        self.diagLabel.font = [UIFont monospacedSystemFontOfSize:9.8 weight:UIFontWeightMedium];
+        self.diagLabel.numberOfLines = 2;
+        [sVip addSubview:self.diagLabel];
+        y += 40.0;
+
+        UILabel *vipFooter = [self makeLabel:CGRectMake(pad, y, fullW, 18) text:@"★ VIP EDITION • made by danutxx ★" size:10.5 bold:YES color:[UIColor whiteColor]];
+        vipFooter.textAlignment = NSTextAlignmentCenter;
+        vipFooter.tag = 9002;
+        [sVip addSubview:vipFooter];
+        y += 26.0;
+
+        sVip.contentSize = CGSizeMake(panelW, y);
+
+        // Timer live pentru VU meter & telemetrie
+        self.uiTimer = [NSTimer scheduledTimerWithTimeInterval:0.10
+                                                        target:self
+                                                      selector:@selector(tickUI)
+                                                      userInfo:nil
+                                                       repeats:YES];
+
+        [self applyThemeVisuals];
+        [self refreshAllUI];
     }
 
     if (self.floatBar.superview != win) {
@@ -755,140 +1241,324 @@ static void apply_purple_led(CALayer *layer, CGFloat radius) {
     [win bringSubviewToFront:self.panel];
 }
 
-- (void)updateStatus {
-    if (self.panel.hidden) return;
-    long total = g_auHits + g_aqHits + g_engHits;
-    if (total == 0) {
-        self.statusLabel.text = [NSString stringWithFormat:@"H:%d | Fara semnal (0)", g_gotHooks];
-        self.statusLabel.textColor = [UIColor systemOrangeColor];
-    } else {
-        NSString *src = g_auHits ? @"AU" : (g_aqHits ? @"AQ" : @"ENG");
-        NSString *fmt = g_lastIsFloat ? @"f" : @"i";
-        self.statusLabel.text = [NSString stringWithFormat:@"H:%d | PRINS %@ %db%@:%ld", g_gotHooks, src, g_lastBits, fmt, total];
-        self.statusLabel.textColor = [UIColor colorWithRed:0.78 green:0.45 blue:1.0 alpha:1.0];
+- (void)applyThemeVisuals {
+    UIColor *acc = accent_for_theme(self.themeIdx);
+    apply_led_theme(self.floatBar.layer, self.themeIdx, 7.5);
+    apply_led_theme(self.panel.layer, self.themeIdx, 12.0);
+
+    self.creditLabel.textColor = acc;
+    self.ledLine.colors = @[
+        (__bridge id)[acc colorWithAlphaComponent:0.15].CGColor,
+        (__bridge id)acc.CGColor,
+        (__bridge id)[acc colorWithAlphaComponent:0.15].CGColor
+    ];
+
+    UIView *badge = [self.panel viewWithTag:9001];
+    if (badge) badge.backgroundColor = acc;
+    UILabel *footer = (UILabel *)[self.panel viewWithTag:9002];
+    if (footer) footer.textColor = acc;
+
+    NSArray *switches = @[self.masterSwitch, self.spartSwitch, self.cleanSwitch, self.miniBarSwitch];
+    for (UISwitch *sw in switches) sw.onTintColor = acc;
+
+    NSArray *sliders = @[self.gainSlider, self.spartDriveSlider, self.bassSlider, self.trebSlider,
+                         self.gateSlider, self.pitchSlider, self.echoMixSlider, self.echoDelaySlider,
+                         self.fxVolSlider, self.alphaSlider];
+    for (UISlider *sl in sliders) {
+        sl.minimumTrackTintColor = acc;
+        sl.thumbTintColor = [UIColor whiteColor];
     }
+
+    self.panel.alpha = self.menuAlpha;
+    [self refreshAllUI];
+}
+
+- (void)refreshAllUI {
+    UIColor *acc = accent_for_theme(self.themeIdx);
+
+    // Bara plutitoare
+    CGFloat barW = self.compactBar ? 74.0 : 94.0;
+    CGFloat barH = self.compactBar ? 22.0 : 28.0;
+    CGRect bf = self.floatBar.frame;
+    bf.size = CGSizeMake(barW, barH);
+    self.floatBar.frame = bf;
+    self.floatBar.layer.cornerRadius = barH / 2.0;
+    self.liveDot.frame = CGRectMake(7, (barH - 6.5) / 2.0, 6.5, 6.5);
+    self.liveDot.layer.cornerRadius = 3.25;
+
+    NSString *barTitle = g_killMic ? @"MUTE" : (g_boostEnabled ? (self.compactBar ? @"danutxx" : @"danutxx VIP") : @"OFF");
+    [self.floatBar setTitle:barTitle forState:UIControlStateNormal];
+
+    // Tabs
+    for (UIButton *tb in self.tabButtons) {
+        BOOL sel = (tb.tag == self.activeTab);
+        tb.backgroundColor = sel ? [acc colorWithAlphaComponent:0.78] : [UIColor colorWithWhite:1.0 alpha:0.07];
+        tb.layer.borderColor = sel ? acc.CGColor : [UIColor colorWithWhite:1.0 alpha:0.15].CGColor;
+        self.tabScrolls[tb.tag].hidden = !sel;
+    }
+
+    // Labels Tab BOOST
+    NSString *gTag = g_spartMode ? @"SPART" : (g_micGain <= 1.2f ? @"Normal" : (g_micGain < 25.0f ? @"Tare" : @"Extrem"));
+    self.gainLabel.text = [NSString stringWithFormat:@"Putere Mic: %.0fx (%@)", g_micGain, gTag];
+    self.spartDriveLabel.text = [NSString stringWithFormat:@"Agresivitate Mic Spart: %.0f%%", g_spartDrive * 100.0f];
+    self.bassLabel.text = [NSString stringWithFormat:@"Bass Boost: %.0f%%", (g_bassBoost / 2.5f) * 100.0f];
+    self.trebLabel.text = [NSString stringWithFormat:@"Claritate (Treble): %.0f%%", (g_trebleBoost / 2.0f) * 100.0f];
+    self.gateLabel.text = [NSString stringWithFormat:@"Noise Gate (Taie fundal): %.0f%%", (g_noiseGate / 0.12f) * 100.0f];
+
+    // Labels & Buttons Tab VOCI
+    for (UIButton *vb in self.voiceButtons) {
+        BOOL sel = (vb.tag == g_voiceMode);
+        vb.backgroundColor = sel ? [acc colorWithAlphaComponent:0.82] : [UIColor colorWithWhite:1.0 alpha:0.07];
+        vb.layer.borderColor = sel ? [UIColor whiteColor].CGColor : [acc colorWithAlphaComponent:0.35].CGColor;
+    }
+    self.pitchLabel.text = [NSString stringWithFormat:@"Ton Voce (reglaj fin): %.2fx", g_pitchRatio];
+    self.echoMixLabel.text = [NSString stringWithFormat:@"Ecou / Reverb Mix: %.0f%%", (g_echoMix / 0.85f) * 100.0f];
+    self.echoDelayLabel.text = [NSString stringWithFormat:@"Timp Ecou: %.0f ms", g_echoDelayMs];
+
+    // Tab FX
+    for (UIButton *fb in self.fxButtons) {
+        BOOL sel = (fb.tag == g_fxMode);
+        fb.backgroundColor = sel ? [UIColor colorWithRed:0.95 green:0.18 blue:0.48 alpha:0.88] : [UIColor colorWithWhite:1.0 alpha:0.07];
+        fb.layer.borderColor = sel ? [UIColor whiteColor].CGColor : [acc colorWithAlphaComponent:0.35].CGColor;
+    }
+    self.fxVolLabel.text = [NSString stringWithFormat:@"Volum Soundboard FX: %.0f%%", g_fxVolume * 100.0f];
+
+    // Tab VIP
+    for (UIButton *tb in self.themeButtons) {
+        BOOL sel = (tb.tag == self.themeIdx);
+        UIColor *tc = accent_for_theme((int)tb.tag);
+        tb.backgroundColor = sel ? [tc colorWithAlphaComponent:0.80] : [UIColor colorWithWhite:1.0 alpha:0.07];
+        tb.layer.borderColor = sel ? [UIColor whiteColor].CGColor : [tc colorWithAlphaComponent:0.55].CGColor;
+    }
+    self.alphaLabel.text = [NSString stringWithFormat:@"Opacitate Meniu: %.0f%%", self.menuAlpha * 100.0f];
+}
+
+- (void)tickUI {
+    float level = g_vuLevel;
+    g_vuLevel *= 0.65f;
+    if (level > 1.0f) level = 1.0f;
+
+    UIColor *acc = accent_for_theme(self.themeIdx);
+    if (g_killMic) {
+        self.liveDot.backgroundColor = [UIColor systemRedColor];
+    } else if (level > 0.08f) {
+        self.liveDot.backgroundColor = [UIColor colorWithRed:0.25 green:1.0 blue:0.55 alpha:1.0];
+    } else {
+        self.liveDot.backgroundColor = g_boostEnabled ? acc : [UIColor grayColor];
+    }
+
+    if (self.panel.hidden) return;
+
+    // Update VU Meter pe tab BOOST
+    if (self.activeTab == 0 && self.vuFill.superview) {
+        CGFloat maxW = self.vuFill.superview.bounds.size.width;
+        CGRect f = self.vuFill.frame;
+        f.size.width = fmaxf(2.0f, maxW * level);
+        self.vuFill.frame = f;
+        if (level > 0.85f) self.vuFill.backgroundColor = [UIColor systemRedColor];
+        else if (level > 0.55f) self.vuFill.backgroundColor = [UIColor systemPinkColor];
+        else self.vuFill.backgroundColor = acc;
+    }
+
+    // Update Consola Diagnostic pe tab VIP
+    if (self.activeTab == 3) {
+        long total = g_auHits + g_aqHits + g_engHits;
+        if (total == 0) {
+            self.diagLabel.text = [NSString stringWithFormat:@"Hooks GOT: %d | Astept microfon in joc...\nmade by danutxx VIP v6", g_gotHooks];
+            self.diagLabel.textColor = [UIColor systemOrangeColor];
+        } else {
+            NSString *src = g_auHits ? @"AudioUnit" : (g_aqHits ? @"AudioQueue" : @"AVEngine");
+            NSString *fmt = g_lastIsFloat ? @"Float" : @"Int";
+            self.diagLabel.text = [NSString stringWithFormat:@"ACTIV: %@ (%d-bit %@ @ %dHz)\nGOT:%d | Pachete:%ld | Nivel:%.0f%%",
+                                   src, g_lastBits, fmt, g_lastSR, g_gotHooks, total, level * 100.0f];
+            self.diagLabel.textColor = [UIColor colorWithRed:0.40 green:1.0 blue:0.65 alpha:1.0];
+        }
+    }
+
     if (g_boostEnabled) {
         apply_hw_gain();
     }
 }
 
-- (void)refreshLabels {
-    float v = g_micGain;
-    NSString *tag = g_earrapeMode ? @"SPART" : (v <= 1.2f ? @"Normal" : (v < 20.0f ? @"Tare" : @"Extrem"));
-    self.valueLabel.text = [NSString stringWithFormat:@"Putere Mic: %.0fx (%@)", v, tag];
-    self.pitchLabel.text = [NSString stringWithFormat:@"Ton Voce (fin): %.2fx", g_pitchRatio];
-
-    [self.floatBar setTitle:(g_boostEnabled ? @"danutxx" : @"OFF") forState:UIControlStateNormal];
-    self.floatBar.alpha = g_boostEnabled ? 1.0 : 0.65;
-
-    for (UIButton *btn in self.voiceButtons) {
-        if (btn.tag == g_voiceMode) {
-            btn.backgroundColor = [UIColor colorWithRed:0.65 green:0.18 blue:0.98 alpha:0.85];
-            btn.layer.borderColor = [UIColor colorWithRed:0.95 green:0.55 blue:1.0 alpha:1.0].CGColor;
-        } else {
-            btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
-            btn.layer.borderColor = [UIColor colorWithRed:0.65 green:0.25 blue:1.0 alpha:0.35].CGColor;
-        }
-    }
-}
-
+// --- Actiuni UI ---
 - (void)togglePanel {
     UIWindow *win = [self activeWindow];
     if (win) {
-        self.panel.center = CGPointMake(win.bounds.size.width / 2.0, win.bounds.size.height / 2.0);
+        CGFloat cx = win.bounds.size.width / 2.0;
+        CGFloat cy = win.bounds.size.height / 2.0;
+        self.panel.center = CGPointMake(cx, cy);
         [win bringSubviewToFront:self.panel];
         [win bringSubviewToFront:self.floatBar];
     }
     self.panel.hidden = !self.panel.hidden;
     if (!self.panel.hidden) {
         patch_got_all();
-        [self updateStatus];
+        [self refreshAllUI];
     }
 }
 
-- (void)switchChanged:(UISwitch *)sw {
+- (void)tabTapped:(UIButton *)btn {
+    self.activeTab = (int)btn.tag;
+    [self refreshAllUI];
+}
+
+- (void)masterChanged:(UISwitch *)sw {
     g_boostEnabled = sw.isOn ? 1 : 0;
-    [[NSUserDefaults standardUserDefaults] setBool:sw.isOn forKey:@"MicBoost_Enabled"];
     apply_hw_gain();
-    [self refreshLabels];
+    [self saveSettings];
+    [self refreshAllUI];
 }
 
-- (void)spartChanged:(UISwitch *)sw {
-    g_earrapeMode = sw.isOn ? 1 : 0;
-    [[NSUserDefaults standardUserDefaults] setBool:sw.isOn forKey:@"MicBoost_Spart"];
-    [self refreshLabels];
-}
-
-- (void)sliderChanged:(UISlider *)sl {
+- (void)gainChanged:(UISlider *)sl {
     g_micGain = sl.value;
-    [[NSUserDefaults standardUserDefaults] setFloat:sl.value forKey:@"MicBoost_Gain"];
-    [self refreshLabels];
+    [self saveSettings];
+    [self refreshAllUI];
 }
 
 - (void)presetTapped:(UIButton *)btn {
-    float val = (float)btn.tag;
-    self.slider.value = val;
-    g_micGain = val;
-    if (!self.toggleSwitch.isOn && val > 1.0f) {
-        self.toggleSwitch.on = YES;
+    g_micGain = (float)btn.tag;
+    self.gainSlider.value = g_micGain;
+    if (!g_boostEnabled && g_micGain > 1.0f) {
         g_boostEnabled = 1;
-        [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"MicBoost_Enabled"];
+        self.masterSwitch.on = YES;
     }
-    [[NSUserDefaults standardUserDefaults] setFloat:val forKey:@"MicBoost_Gain"];
     apply_hw_gain();
-    [self refreshLabels];
+    [self saveSettings];
+    [self refreshAllUI];
 }
 
-- (void)voiceBtnTapped:(UIButton *)btn {
-    int mode = (int)btn.tag;
-    g_voiceMode = mode;
+- (void)spartChanged:(UISwitch *)sw {
+    g_spartMode = sw.isOn ? 1 : 0;
+    if (g_spartMode && g_cleanLoud) {
+        g_cleanLoud = 0;
+        self.cleanSwitch.on = NO;
+    }
+    [self saveSettings];
+    [self refreshAllUI];
+}
 
-    // Seteaza automat tonul ideal pentru fiecare voce
-    static const float defaultPitches[8] = {
+- (void)spartDriveChanged:(UISlider *)sl {
+    g_spartDrive = sl.value;
+    [self saveSettings];
+    [self refreshAllUI];
+}
+
+- (void)cleanChanged:(UISwitch *)sw {
+    g_cleanLoud = sw.isOn ? 1 : 0;
+    if (g_cleanLoud && g_spartMode) {
+        g_spartMode = 0;
+        self.spartSwitch.on = NO;
+    }
+    [self saveSettings];
+    [self refreshAllUI];
+}
+
+- (void)bassChanged:(UISlider *)sl { g_bassBoost = sl.value; [self saveSettings]; [self refreshAllUI]; }
+- (void)trebChanged:(UISlider *)sl { g_trebleBoost = sl.value; [self saveSettings]; [self refreshAllUI]; }
+- (void)gateChanged:(UISlider *)sl { g_noiseGate = sl.value; [self saveSettings]; [self refreshAllUI]; }
+
+- (void)voiceTapped:(UIButton *)btn {
+    int m = (int)btn.tag;
+    g_voiceMode = m;
+    static const float defPitch[12] = {
         1.00f, // 0: Normal
         1.32f, // 1: Femeie
         1.48f, // 2: Fata
-        0.80f, // 3: Barbat gros
-        0.64f, // 4: Demon
-        1.00f, // 5: Politie
-        1.00f, // 6: Robot
-        1.00f  // 7: Ecou
+        0.80f, // 3: Barbat
+        0.62f, // 4: Demon
+        1.62f, // 5: Copil
+        1.00f, // 6: Politie
+        1.05f, // 7: Megafon
+        1.00f, // 8: Robot
+        1.18f, // 9: Alien
+        0.92f, // 10: Pestera
+        1.00f  // 11: Telefon
     };
-    g_pitchRatio = defaultPitches[mode];
+    g_pitchRatio = defPitch[m];
     self.pitchSlider.value = g_pitchRatio;
-
-    // Daca alegi o voce realista, asigura-te ca modul e activ
-    if (!self.toggleSwitch.isOn && mode != 0) {
-        self.toggleSwitch.on = YES;
+    if (!g_boostEnabled && m != 0) {
         g_boostEnabled = 1;
-        [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"MicBoost_Enabled"];
+        self.masterSwitch.on = YES;
     }
-
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    [ud setInteger:g_voiceMode forKey:@"MicBoost_Voice"];
-    [ud setFloat:g_pitchRatio forKey:@"MicBoost_Pitch"];
-    [self refreshLabels];
+    [self saveSettings];
+    [self refreshAllUI];
 }
 
-- (void)pitchSliderChanged:(UISlider *)sl {
-    g_pitchRatio = sl.value;
-    [[NSUserDefaults standardUserDefaults] setFloat:g_pitchRatio forKey:@"MicBoost_Pitch"];
-    [self refreshLabels];
+- (void)pitchChanged:(UISlider *)sl     { g_pitchRatio = sl.value; [self saveSettings]; [self refreshAllUI]; }
+- (void)echoMixChanged:(UISlider *)sl   { g_echoMix = sl.value; [self saveSettings]; [self refreshAllUI]; }
+- (void)echoDelayChanged:(UISlider *)sl { g_echoDelayMs = sl.value; [self saveSettings]; [self refreshAllUI]; }
+
+- (void)fxTapped:(UIButton *)btn {
+    int chosen = (int)btn.tag;
+    g_fxMode = (g_fxMode == chosen) ? 0 : chosen;
+    [self refreshAllUI];
+}
+
+- (void)stopFxTapped {
+    g_fxMode = 0;
+    [self refreshAllUI];
+}
+
+- (void)fxVolChanged:(UISlider *)sl { g_fxVolume = sl.value; [self saveSettings]; [self refreshAllUI]; }
+
+- (void)killChanged:(UISwitch *)sw {
+    g_killMic = sw.isOn ? 1 : 0;
+    [self refreshAllUI];
+}
+
+- (void)themeTapped:(UIButton *)btn {
+    self.themeIdx = (int)btn.tag;
+    [self saveSettings];
+    [self applyThemeVisuals];
+}
+
+- (void)alphaChanged:(UISlider *)sl {
+    self.menuAlpha = sl.value;
+    self.panel.alpha = self.menuAlpha;
+    [self saveSettings];
+    [self refreshAllUI];
+}
+
+- (void)miniBarChanged:(UISwitch *)sw {
+    self.compactBar = sw.isOn ? 1 : 0;
+    [self saveSettings];
+    [self refreshAllUI];
+}
+
+- (void)resetAllTapped {
+    g_boostEnabled = 1;  self.masterSwitch.on = YES;
+    g_micGain = 1.0f;    self.gainSlider.value = 1.0f;
+    g_spartMode = 0;     self.spartSwitch.on = NO;
+    g_spartDrive = 0.65f; self.spartDriveSlider.value = 0.65f;
+    g_cleanLoud = 0;     self.cleanSwitch.on = NO;
+    g_bassBoost = 0.0f;  self.bassSlider.value = 0.0f;
+    g_trebleBoost = 0.0f; self.trebSlider.value = 0.0f;
+    g_noiseGate = 0.0f;  self.gateSlider.value = 0.0f;
+    g_voiceMode = 0;
+    g_pitchRatio = 1.0f; self.pitchSlider.value = 1.0f;
+    g_echoMix = 0.0f;    self.echoMixSlider.value = 0.0f;
+    g_echoDelayMs = 200.0f; self.echoDelaySlider.value = 200.0f;
+    g_fxMode = 0;
+    g_killMic = 0;       self.killSwitch.on = NO;
+    self.themeIdx = 0;
+    self.menuAlpha = 0.95f; self.alphaSlider.value = 0.95f;
+    [self saveSettings];
+    [self applyThemeVisuals];
 }
 
 - (void)handlePan:(UIPanGestureRecognizer *)pan {
-    UIView *superview = self.floatBar.superview;
-    if (!superview) return;
-    CGPoint t = [pan translationInView:superview];
+    UIView *sv = self.floatBar.superview;
+    if (!sv) return;
+    CGPoint t = [pan translationInView:sv];
     CGPoint c = CGPointMake(self.floatBar.center.x + t.x, self.floatBar.center.y + t.y);
     CGFloat hw = self.floatBar.bounds.size.width / 2.0;
     CGFloat hh = self.floatBar.bounds.size.height / 2.0;
     if (c.x < hw) c.x = hw;
-    if (c.x > superview.bounds.size.width - hw) c.x = superview.bounds.size.width - hw;
+    if (c.x > sv.bounds.size.width - hw) c.x = sv.bounds.size.width - hw;
     if (c.y < hh) c.y = hh;
-    if (c.y > superview.bounds.size.height - hh) c.y = superview.bounds.size.height - hh;
+    if (c.y > sv.bounds.size.height - hh) c.y = sv.bounds.size.height - hh;
     self.floatBar.center = c;
-    [pan setTranslation:CGPointZero inView:superview];
+    [pan setTranslation:CGPointZero inView:sv];
 }
 
 @end
@@ -921,7 +1591,7 @@ static void init_mic_boost(void) {
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification *note) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [[MicBoostMenu shared] attachToWindow];
+            [[MicBoostVIP shared] attachToWindow];
         });
     }];
 }
